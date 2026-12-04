@@ -1,1 +1,17 @@
-
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "urbanbites",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-04",
+  "assets": {
+    "directory": "./",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "urban-bites-db",
+      "database_id": "755e64f7-a7d7-4aaf-9090-5eac0120efd6"
+    }
+  ]
+}
