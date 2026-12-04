@@ -434,6 +434,7 @@ const menuItems = [
         description: "Creamy custard with caramelised sugar topping.",
         image: "https://images.unsplash.com/photo-1470324161839-ce2bb6fa6bc3?w=500"
     }
+
 ];
 
 
@@ -442,6 +443,7 @@ const menuItems = [
 // ==========================================
 
 let cart = [];
+let checkoutInProgress = false;
 
 
 // ==========================================
@@ -530,6 +532,11 @@ document.querySelectorAll(".category-btn").forEach(button => {
 
 function addToCart(id) {
 
+    if (checkoutInProgress) {
+        alert("Please wait while your order is being saved.");
+        return;
+    }
+
     const item = menuItems.find(product => product.id === id);
 
     if (!item) return;
@@ -589,6 +596,7 @@ function addToCart(id) {
     updateCart();
 
     alert(`${item.name} added to your cart!`);
+
 }
 
 
@@ -704,6 +712,8 @@ function escapeHTML(value) {
 
 function changeQuantity(id, change, encodedRemarks) {
 
+    if (checkoutInProgress) return;
+
     const remarks = decodeURIComponent(encodedRemarks);
 
     const item = cart.find(
@@ -736,6 +746,8 @@ function changeQuantity(id, change, encodedRemarks) {
 
 function removeItem(id, encodedRemarks) {
 
+    if (checkoutInProgress) return;
+
     const remarks = decodeURIComponent(encodedRemarks);
 
     cart = cart.filter(
@@ -748,10 +760,12 @@ function removeItem(id, encodedRemarks) {
 
 
 // ==========================================
-// CHECKOUT
+// CHECKOUT - SAVE ORDER TO DATABASE
 // ==========================================
 
-function checkout() {
+async function checkout() {
+
+    if (checkoutInProgress) return;
 
     if (cart.length === 0) {
 
@@ -766,8 +780,11 @@ function checkout() {
     if (customerName === null) return;
 
     if (!customerName.trim() || customerName.trim().length > 80) {
+
         alert("Please enter a valid name (maximum 80 characters).");
+
         return;
+
     }
 
     const tableNumber = prompt("Please enter your table number:");
@@ -775,61 +792,130 @@ function checkout() {
     if (tableNumber === null) return;
 
     if (!tableNumber.trim() || tableNumber.trim().length > 20) {
+
         alert("Please enter a valid table number.");
+
         return;
+
     }
 
-    let orderSummary = `
+    const checkoutButton = document.getElementById("checkout-btn");
+
+    // Save a copy of the current cart
+    const orderedItems = cart.map(item => ({ ...item }));
+
+    checkoutInProgress = true;
+
+    checkoutButton.disabled = true;
+    checkoutButton.textContent = "Saving Order...";
+
+    try {
+
+        const response = await fetch("/api/orders", {
+
+            method: "POST",
+
+            headers: {
+                "Content-Type": "application/json"
+            },
+
+            body: JSON.stringify({
+
+                customerName: customerName.trim(),
+
+                tableNumber: tableNumber.trim(),
+
+                items: orderedItems.map(item => ({
+                    id: item.id,
+                    quantity: item.quantity,
+                    remarks: item.remarks || ""
+                }))
+
+            })
+
+        });
+
+        let result;
+
+        try {
+
+            result = await response.json();
+
+        } catch {
+
+            throw new Error("The server returned an invalid response.");
+
+        }
+
+        if (!response.ok || !result.success) {
+
+            throw new Error(
+                result.message || "Unable to save your order."
+            );
+
+        }
+
+        // Build order confirmation
+        const orderDetails = orderedItems.map(item => {
+
+            return `
+${item.name}
+Quantity: ${item.quantity}
+${item.remarks ? "Remarks: " + item.remarks : ""}
+`;
+
+        }).join("\n");
+
+        alert(`
 ================================
          URBAN BITES
-     GOOD FOOD. GREAT MOMENTS.
+       ORDER CONFIRMED
 ================================
 
+Order Number: #${result.orderId}
 Customer: ${customerName.trim()}
 Table: ${tableNumber.trim()}
 
 --------------------------------
              ORDER
 --------------------------------
-`;
 
-    let grandTotal = 0;
+${orderDetails}
 
-    cart.forEach(item => {
+--------------------------------
 
-        const subtotal = item.price * item.quantity;
+TOTAL: RM ${result.totalAmount}
 
-        grandTotal += subtotal;
-
-        orderSummary += `
-${item.name}
-Quantity: ${item.quantity}
-Price: RM ${item.price.toFixed(2)}
-Subtotal: RM ${subtotal.toFixed(2)}
-`;
-
-        if (item.remarks) {
-            orderSummary += `Remarks: ${item.remarks}\n`;
-        }
-
-        orderSummary += "--------------------------------\n";
-
-    });
-
-    orderSummary += `
-TOTAL: RM ${grandTotal.toFixed(2)}
+Payment: UNPAID
+Status: PENDING
 
 ================================
       THANK YOU FOR ORDERING!
 ================================
-`;
+        `);
 
-    alert(orderSummary);
+        // Clear cart only after successful database response
+        cart = [];
 
-    // Clear cart after successful demo checkout
-    cart = [];
+        updateCart();
 
-    updateCart();
+    } catch (error) {
+
+        console.error("Checkout error:", error);
+
+        alert(
+            (error.message || "Something went wrong.") +
+            "\n\nYour cart has been kept. Please try again."
+        );
+
+    } finally {
+
+        checkoutInProgress = false;
+
+        checkoutButton.disabled = false;
+        checkoutButton.textContent = "Proceed to Checkout →";
+
+    }
 
 }
 
