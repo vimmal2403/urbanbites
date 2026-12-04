@@ -1,458 +1,556 @@
-
 // ==========================================
 // URBAN BITES - CLOUDFLARE WORKER
+// Customer ordering + secure owner dashboard
 // ==========================================
 
 const JSON_HEADERS = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+  "Content-Type": "application/json; charset=utf-8",
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff"
 };
 
-function jsonResponse(data, status = 200) {
+const SESSION_COOKIE = "__Host-ub_session";
+const SESSION_MAX_AGE = 7 * 24 * 60 * 60;
+const PBKDF2_ITERATIONS = 310000;
+const encoder = new TextEncoder();
 
-    return new Response(JSON.stringify(data), {
-        status,
-        headers: JSON_HEADERS
-    });
-
+function jsonResponse(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...JSON_HEADERS, ...extraHeaders }
+  });
 }
 
+function bytesToBase64(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
 
-// ==========================================
-// CREATE CUSTOMER ORDER
-// ==========================================
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function constantTimeEqual(a, b) {
+  const left = encoder.encode(String(a));
+  const right = encoder.encode(String(b));
+  let difference = left.length ^ right.length;
+  const length = Math.max(left.length, right.length);
+  for (let i = 0; i < length; i++) {
+    difference |= (left[i] || 0) ^ (right[i] || 0);
+  }
+  return difference === 0;
+}
+
+async function sha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({
+    name: "PBKDF2",
+    salt,
+    iterations: PBKDF2_ITERATIONS,
+    hash: "SHA-256"
+  }, key, 256);
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  try {
+    const [algorithm, iterationsText, saltText, expectedText] = String(storedHash).split("$");
+    const iterations = Number(iterationsText);
+    if (algorithm !== "pbkdf2_sha256" || !Number.isInteger(iterations) || iterations < 100000 || iterations > 1000000) return false;
+    const salt = base64ToBytes(saltText);
+    const expected = base64ToBytes(expectedText);
+    const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits({
+      name: "PBKDF2",
+      salt,
+      iterations,
+      hash: "SHA-256"
+    }, key, 256);
+    const actual = new Uint8Array(bits);
+    if (actual.length !== expected.length) return false;
+    let difference = 0;
+    for (let i = 0; i < actual.length; i++) difference |= actual[i] ^ expected[i];
+    return difference === 0;
+  } catch {
+    return false;
+  }
+}
+
+function getCookie(request, name) {
+  const cookieHeader = request.headers.get("Cookie") || "";
+  for (const part of cookieHeader.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0) continue;
+    const key = part.slice(0, separator).trim();
+    if (key === name) return part.slice(separator + 1).trim();
+  }
+  return null;
+}
+
+function sessionCookie(token) {
+  return `${SESSION_COOKIE}=${token}; Max-Age=${SESSION_MAX_AGE}; Path=/; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function clearSessionCookie() {
+  return `${SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function isSameOrigin(request) {
+  const origin = request.headers.get("Origin");
+  return Boolean(origin) && origin === new URL(request.url).origin;
+}
+
+async function readJson(request, maxBytes = 50000) {
+  const contentType = request.headers.get("Content-Type") || "";
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return { error: "Content-Type must be application/json." };
+  }
+  const text = await request.text();
+  if (text.length > maxBytes) return { error: "Request is too large." };
+  try {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "Invalid request body." };
+    return { value };
+  } catch {
+    return { error: "Invalid JSON request." };
+  }
+}
+
+async function getOwner(request, env) {
+  const token = getCookie(request, SESSION_COOKIE);
+  if (!token || token.length < 30 || token.length > 200) return null;
+  const tokenHash = await sha256Hex(token);
+  return await env.DB.prepare(`
+    SELECT u.id, u.email, u.full_name
+    FROM owner_sessions s
+    INNER JOIN owner_users u ON u.id = s.owner_id
+    WHERE s.token_hash = ?
+      AND s.expires_at > CURRENT_TIMESTAMP
+      AND u.is_active = 1
+    LIMIT 1
+  `).bind(tokenHash).first();
+}
+
+async function createOwnerSession(env, ownerId) {
+  const randomBytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = bytesToBase64Url(randomBytes);
+  const tokenHash = await sha256Hex(token);
+
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM owner_sessions WHERE expires_at <= CURRENT_TIMESTAMP"),
+    env.DB.prepare(`
+      INSERT INTO owner_sessions (owner_id, token_hash, expires_at)
+      VALUES (?, ?, datetime('now', '+7 days'))
+    `).bind(ownerId, tokenHash)
+  ]);
+
+  return token;
+}
+
+async function getLoginAttemptKeys(request, email) {
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown-ip";
+  return {
+    email: email.toLowerCase(),
+    ipHash: await sha256Hex(ip)
+  };
+}
+
+async function isLoginRateLimited(env, email, ipHash) {
+  const result = await env.DB.prepare(`
+    SELECT COUNT(*) AS attempts
+    FROM owner_login_attempts
+    WHERE attempted_at >= datetime('now', '-15 minutes')
+      AND (email = ? OR ip_hash = ?)
+  `).bind(email, ipHash).first();
+  return Number(result?.attempts || 0) >= 10;
+}
+
+async function recordFailedLogin(env, email, ipHash) {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM owner_login_attempts WHERE attempted_at < datetime('now', '-1 day')"),
+    env.DB.prepare("INSERT INTO owner_login_attempts (email, ip_hash) VALUES (?, ?)").bind(email, ipHash)
+  ]);
+}
+
+async function setupOwner(request, env) {
+  if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  if (!env.OWNER_SETUP_KEY) return jsonResponse({ success: false, message: "Owner setup is currently disabled. Add the OWNER_SETUP_KEY secret in Cloudflare first." }, 503);
+
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+  const body = parsed.value;
+
+  const setupKey = typeof body.setupKey === "string" ? body.setupKey : "";
+  const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+
+  if (!constantTimeEqual(setupKey, env.OWNER_SETUP_KEY)) {
+    return jsonResponse({ success: false, message: "Setup key is incorrect." }, 403);
+  }
+  if (!fullName || fullName.length > 80) return jsonResponse({ success: false, message: "Enter a name between 1 and 80 characters." }, 400);
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ success: false, message: "Enter a valid email address." }, 400);
+  if (password.length < 12 || password.length > 128) return jsonResponse({ success: false, message: "Use a password between 12 and 128 characters." }, 400);
+
+  const existing = await env.DB.prepare("SELECT COUNT(*) AS total FROM owner_users").first();
+  if (Number(existing?.total || 0) > 0) {
+    return jsonResponse({ success: false, message: "An owner account already exists. New public owner setup is disabled." }, 409);
+  }
+
+  const passwordHash = await hashPassword(password);
+  try {
+    await env.DB.prepare(`
+      INSERT INTO owner_users (email, password_hash, full_name, is_active)
+      VALUES (?, ?, ?, 1)
+    `).bind(email, passwordHash, fullName).run();
+  } catch (error) {
+    console.error("Owner setup insert failed:", error);
+    return jsonResponse({ success: false, message: "Could not create the owner account. Check whether the email is already registered." }, 409);
+  }
+
+  return jsonResponse({
+    success: true,
+    message: "Owner account created. Remove the OWNER_SETUP_KEY secret from Cloudflare, then sign in."
+  }, 201);
+}
+
+async function loginOwner(request, env) {
+  if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+
+  const email = typeof parsed.value.email === "string" ? parsed.value.email.trim().toLowerCase() : "";
+  const password = typeof parsed.value.password === "string" ? parsed.value.password : "";
+  if (!email || email.length > 254 || !password || password.length > 128) {
+    return jsonResponse({ success: false, message: "Email or password is incorrect." }, 401);
+  }
+
+  const keys = await getLoginAttemptKeys(request, email);
+  if (await isLoginRateLimited(env, keys.email, keys.ipHash)) {
+    return jsonResponse({ success: false, message: "Too many login attempts. Please wait 15 minutes before trying again." }, 429);
+  }
+
+  const owner = await env.DB.prepare(`
+    SELECT id, email, password_hash, full_name, is_active
+    FROM owner_users
+    WHERE email = ? COLLATE NOCASE
+    LIMIT 1
+  `).bind(email).first();
+
+  const valid = owner && Number(owner.is_active) === 1
+    ? await verifyPassword(password, owner.password_hash)
+    : false;
+
+  if (!valid) {
+    await recordFailedLogin(env, keys.email, keys.ipHash);
+    return jsonResponse({ success: false, message: "Email or password is incorrect." }, 401);
+  }
+
+  const token = await createOwnerSession(env, owner.id);
+  await env.DB.prepare("DELETE FROM owner_login_attempts WHERE email = ? AND ip_hash = ?").bind(keys.email, keys.ipHash).run();
+
+  return jsonResponse({
+    success: true,
+    owner: { fullName: owner.full_name, email: owner.email }
+  }, 200, { "Set-Cookie": sessionCookie(token) });
+}
+
+async function logoutOwner(request, env) {
+  if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  const token = getCookie(request, SESSION_COOKIE);
+  if (token) {
+    const tokenHash = await sha256Hex(token);
+    await env.DB.prepare("DELETE FROM owner_sessions WHERE token_hash = ?").bind(tokenHash).run();
+  }
+  return jsonResponse({ success: true, message: "Signed out." }, 200, { "Set-Cookie": clearSessionCookie() });
+}
 
 async function createOrder(request, env) {
+  if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+  const body = parsed.value;
 
-    let body;
+  const customerName = typeof body.customerName === "string" ? body.customerName.trim() : "";
+  const tableNumber = typeof body.tableNumber === "string" ? body.tableNumber.trim() : "";
 
-    try {
+  if (!customerName || customerName.length > 80) return jsonResponse({ success: false, message: "Please enter a valid customer name." }, 400);
+  if (!tableNumber || tableNumber.length > 20) return jsonResponse({ success: false, message: "Please enter a valid table number." }, 400);
+  if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 100) {
+    return jsonResponse({ success: false, message: "Your order contains an invalid number of items." }, 400);
+  }
 
-        const requestText = await request.text();
-
-        if (requestText.length > 50000) {
-            return jsonResponse({
-                success: false,
-                message: "Order request is too large."
-            }, 413);
-        }
-
-        body = JSON.parse(requestText);
-
-    } catch {
-
-        return jsonResponse({
-            success: false,
-            message: "Invalid order request."
-        }, 400);
-
+  const submittedItems = [];
+  for (const item of body.items) {
+    if (!item || !Number.isSafeInteger(item.id) || item.id < 1 || !Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 99) {
+      return jsonResponse({ success: false, message: "Invalid food item or quantity." }, 400);
     }
-
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-
-        return jsonResponse({
-            success: false,
-            message: "Invalid order information."
-        }, 400);
-
-    }
-
-    // ==========================================
-    // CUSTOMER DETAILS
-    // ==========================================
-
-    const customerName =
-        typeof body.customerName === "string"
-            ? body.customerName.trim()
-            : "";
-
-    const tableNumber =
-        typeof body.tableNumber === "string"
-            ? body.tableNumber.trim()
-            : "";
-
-    if (!customerName || customerName.length > 80) {
-
-        return jsonResponse({
-            success: false,
-            message: "Please enter a valid customer name."
-        }, 400);
-
-    }
-
-    if (!tableNumber || tableNumber.length > 20) {
-
-        return jsonResponse({
-            success: false,
-            message: "Please enter a valid table number."
-        }, 400);
-
-    }
-
-
-    // ==========================================
-    // VALIDATE ORDER ITEMS
-    // ==========================================
-
-    if (
-        !Array.isArray(body.items) ||
-        body.items.length === 0 ||
-        body.items.length > 100
-    ) {
-
-        return jsonResponse({
-            success: false,
-            message: "Your order contains an invalid number of items."
-        }, 400);
-
-    }
-
-    const submittedItems = [];
-
-    for (const item of body.items) {
-
-        if (
-            !item ||
-            !Number.isSafeInteger(item.id) ||
-            item.id < 1 ||
-            !Number.isSafeInteger(item.quantity) ||
-            item.quantity < 1 ||
-            item.quantity > 99
-        ) {
-
-            return jsonResponse({
-                success: false,
-                message: "Invalid food item or quantity."
-            }, 400);
-
-        }
-
-        const remarks =
-            item.remarks === undefined || item.remarks === null
-                ? ""
-                : item.remarks;
-
-        if (
-            typeof remarks !== "string" ||
-            remarks.length > 200
-        ) {
-
-            return jsonResponse({
-                success: false,
-                message: "Invalid order remarks."
-            }, 400);
-
-        }
-
-        submittedItems.push({
-            id: item.id,
-            quantity: item.quantity,
-            remarks: remarks.trim()
-        });
-
-    }
-
-
-    // ==========================================
-    // VERIFY MENU PRICES FROM D1
-    // ==========================================
-
-    const uniqueIds = [
-        ...new Set(submittedItems.map(item => item.id))
-    ];
-
-    const placeholders = uniqueIds.map(() => "?").join(", ");
-
-    const menuResult = await env.DB.prepare(`
-        SELECT id, name, price_sen
-        FROM menu_items
-        WHERE is_available = 1
-        AND id IN (${placeholders})
-    `).bind(...uniqueIds).all();
-
-    const menuMap = new Map(
-        (menuResult.results || []).map(item => [
-            Number(item.id),
-            item
-        ])
-    );
-
-    if (menuMap.size !== uniqueIds.length) {
-
-        return jsonResponse({
-            success: false,
-            message: "Some menu items are unavailable. Please refresh your menu."
-        }, 409);
-
-    }
-
-
-    // ==========================================
-    // CALCULATE TOTAL USING DATABASE PRICES
-    // ==========================================
-
-    let totalAmountSen = 0;
-
-    const verifiedItems = [];
-
-    for (const submitted of submittedItems) {
-
-        const menuItem = menuMap.get(submitted.id);
-
-        const unitPriceSen = Number(menuItem.price_sen);
-
-        if (
-            !Number.isSafeInteger(unitPriceSen) ||
-            unitPriceSen <= 0
-        ) {
-
-            throw new Error("Invalid menu price in database.");
-
-        }
-
-        const subtotalSen = unitPriceSen * submitted.quantity;
-
-        if (!Number.isSafeInteger(subtotalSen)) {
-            throw new Error("Order subtotal is too large.");
-        }
-
-        totalAmountSen += subtotalSen;
-
-        if (!Number.isSafeInteger(totalAmountSen)) {
-            throw new Error("Order total is too large.");
-        }
-
-        verifiedItems.push({
-
-            id: menuItem.id,
-            name: menuItem.name,
-            quantity: submitted.quantity,
-            unitPriceSen,
-            subtotalSen,
-            remarks: submitted.remarks
-
-        });
-
-    }
-
-
-    // ==========================================
-    // GENERATE UNIQUE ORDER REFERENCE
-    // ==========================================
-
-    const orderToken = crypto.randomUUID();
-
-
-    // ==========================================
-    // SAVE ORDER AND ITEMS TO D1
-    // ==========================================
-
-    const statements = [
-
-        // Save the main customer order
-        env.DB.prepare(`
-            INSERT INTO orders (
-                customer_name,
-                table_number,
-                total_amount_sen,
-                payment_status,
-                order_status,
-                order_token
-            )
-            VALUES (?, ?, ?, 'unpaid', 'pending', ?)
-        `).bind(
-            customerName,
-            tableNumber,
-            totalAmountSen,
-            orderToken
-        ),
-
-        // Save every food item using the unique order reference
-        ...verifiedItems.map(item => {
-
-            return env.DB.prepare(`
-                INSERT INTO order_items (
-                    order_id,
-                    menu_item_id,
-                    item_name,
-                    quantity,
-                    unit_price_sen,
-                    subtotal_sen,
-                    remarks
-                )
-                SELECT
-                    id,
-                    ?,
-                    ?,
-                    ?,
-                    ?,
-                    ?,
-                    ?
-                FROM orders
-                WHERE order_token = ?
-            `).bind(
-                item.id,
-                item.name,
-                item.quantity,
-                item.unitPriceSen,
-                item.subtotalSen,
-                item.remarks,
-                orderToken
-            );
-
-        })
-
-    ];
-
-    // D1 executes the statements together as one transaction
-    const results = await env.DB.batch(statements);
-
-
-    // ==========================================
-    // GET SAVED ORDER ID
-    // ==========================================
-
-    const orderId = Number(
-        results[0]?.meta?.last_row_id
-    );
-
-    if (!Number.isSafeInteger(orderId) || orderId < 1) {
-
-        throw new Error("Could not retrieve the saved order ID.");
-
-    }
-
-
-    // ==========================================
-    // SUCCESS RESPONSE
-    // ==========================================
-
-    return jsonResponse({
-
-        success: true,
-
-        message: "Your order has been saved successfully!",
-
-        orderId,
-
-        totalAmountSen,
-
-        totalAmount: (totalAmountSen / 100).toFixed(2),
-
-        paymentStatus: "unpaid",
-
-        orderStatus: "pending"
-
-    }, 201);
-
+    const remarks = item.remarks === undefined || item.remarks === null ? "" : item.remarks;
+    if (typeof remarks !== "string" || remarks.length > 200) return jsonResponse({ success: false, message: "Invalid order remarks." }, 400);
+    submittedItems.push({ id: item.id, quantity: item.quantity, remarks: remarks.trim() });
+  }
+
+  const uniqueIds = [...new Set(submittedItems.map(item => item.id))];
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const menuResult = await env.DB.prepare(`
+    SELECT id, name, price_sen
+    FROM menu_items
+    WHERE is_available = 1 AND id IN (${placeholders})
+  `).bind(...uniqueIds).all();
+
+  const menuMap = new Map((menuResult.results || []).map(item => [Number(item.id), item]));
+  if (menuMap.size !== uniqueIds.length) {
+    return jsonResponse({ success: false, message: "Some menu items are unavailable. Please refresh your menu." }, 409);
+  }
+
+  let totalAmountSen = 0;
+  const verifiedItems = [];
+  for (const submitted of submittedItems) {
+    const menuItem = menuMap.get(submitted.id);
+    const unitPriceSen = Number(menuItem.price_sen);
+    if (!Number.isSafeInteger(unitPriceSen) || unitPriceSen <= 0) throw new Error("Invalid menu price in database.");
+    const subtotalSen = unitPriceSen * submitted.quantity;
+    if (!Number.isSafeInteger(subtotalSen)) throw new Error("Order subtotal is too large.");
+    totalAmountSen += subtotalSen;
+    if (!Number.isSafeInteger(totalAmountSen)) throw new Error("Order total is too large.");
+    verifiedItems.push({
+      id: menuItem.id,
+      name: menuItem.name,
+      quantity: submitted.quantity,
+      unitPriceSen,
+      subtotalSen,
+      remarks: submitted.remarks
+    });
+  }
+
+  const orderToken = crypto.randomUUID();
+  const statements = [
+    env.DB.prepare(`
+      INSERT INTO orders (
+        customer_name, table_number, total_amount_sen,
+        payment_status, order_status, order_token
+      ) VALUES (?, ?, ?, 'unpaid', 'pending', ?)
+    `).bind(customerName, tableNumber, totalAmountSen, orderToken),
+    ...verifiedItems.map(item => env.DB.prepare(`
+      INSERT INTO order_items (
+        order_id, menu_item_id, item_name, quantity,
+        unit_price_sen, subtotal_sen, remarks
+      )
+      SELECT id, ?, ?, ?, ?, ?, ?
+      FROM orders WHERE order_token = ?
+    `).bind(item.id, item.name, item.quantity, item.unitPriceSen, item.subtotalSen, item.remarks, orderToken))
+  ];
+
+  const results = await env.DB.batch(statements);
+  const orderId = Number(results[0]?.meta?.last_row_id);
+  if (!Number.isSafeInteger(orderId) || orderId < 1) throw new Error("Could not retrieve the saved order ID.");
+
+  return jsonResponse({
+    success: true,
+    message: "Your order has been saved successfully!",
+    orderId,
+    totalAmountSen,
+    totalAmount: (totalAmountSen / 100).toFixed(2),
+    paymentStatus: "unpaid",
+    orderStatus: "pending"
+  }, 201);
 }
 
+async function dashboardOverview(env) {
+  const [today, month, week, recent] = await Promise.all([
+    env.DB.prepare(`
+      SELECT
+        COUNT(*) AS order_count,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status <> 'cancelled' THEN total_amount_sen ELSE 0 END), 0) AS paid_sales_sen,
+        SUM(CASE WHEN order_status IN ('pending', 'preparing') THEN 1 ELSE 0 END) AS pending_orders,
+        SUM(CASE WHEN payment_status <> 'paid' AND order_status <> 'cancelled' THEN 1 ELSE 0 END) AS unpaid_orders
+      FROM orders
+      WHERE is_test = 0
+        AND date(datetime(created_at, '+8 hours')) = date('now', '+8 hours')
+        AND order_status <> 'cancelled'
+    `).first(),
+    env.DB.prepare(`
+      SELECT
+        COUNT(*) AS order_count,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status <> 'cancelled' THEN total_amount_sen ELSE 0 END), 0) AS paid_sales_sen
+      FROM orders
+      WHERE is_test = 0
+        AND date(datetime(created_at, '+8 hours')) >= date('now', '+8 hours', 'start of month')
+        AND date(datetime(created_at, '+8 hours')) <= date('now', '+8 hours')
+        AND order_status <> 'cancelled'
+    `).first(),
+    env.DB.prepare(`
+      SELECT
+        date(datetime(created_at, '+8 hours')) AS day,
+        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status <> 'cancelled' THEN total_amount_sen ELSE 0 END), 0) AS paid_sales_sen,
+        COUNT(*) AS order_count
+      FROM orders
+      WHERE is_test = 0
+        AND date(datetime(created_at, '+8 hours')) >= date('now', '+8 hours', '-6 days')
+        AND date(datetime(created_at, '+8 hours')) <= date('now', '+8 hours')
+        AND order_status <> 'cancelled'
+      GROUP BY date(datetime(created_at, '+8 hours'))
+      ORDER BY day ASC
+    `).all(),
+    env.DB.prepare(`
+      SELECT
+        id, customer_name, table_number, total_amount_sen,
+        payment_status, order_status,
+        datetime(created_at, '+8 hours') AS created_at_myt
+      FROM orders
+      WHERE is_test = 0
+      ORDER BY id DESC
+      LIMIT 8
+    `).all()
+  ]);
 
-// ==========================================
-// MAIN WORKER
-// ==========================================
+  return {
+    today: {
+      orderCount: Number(today?.order_count || 0),
+      paidSalesSen: Number(today?.paid_sales_sen || 0),
+      pendingOrders: Number(today?.pending_orders || 0),
+      unpaidOrders: Number(today?.unpaid_orders || 0)
+    },
+    month: {
+      orderCount: Number(month?.order_count || 0),
+      paidSalesSen: Number(month?.paid_sales_sen || 0)
+    },
+    week: (week.results || []).map(row => ({
+      day: row.day,
+      paidSalesSen: Number(row.paid_sales_sen || 0),
+      orderCount: Number(row.order_count || 0)
+    })),
+    recentOrders: recent.results || [],
+    financeNote: "Revenue includes paid, non-cancelled orders only. Expenses and profit are not enabled until finance records are added."
+  };
+}
+
+async function listOrders(env, url) {
+  const allowedStatuses = new Set(["pending", "preparing", "completed", "cancelled"]);
+  const status = url.searchParams.get("status") || "all";
+  const rawLimit = Number(url.searchParams.get("limit") || 50);
+  const limit = Number.isInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
+
+  let statement;
+  if (status !== "all" && allowedStatuses.has(status)) {
+    statement = env.DB.prepare(`
+      SELECT id, customer_name, table_number, total_amount_sen,
+        payment_status, order_status, datetime(created_at, '+8 hours') AS created_at_myt
+      FROM orders
+      WHERE is_test = 0 AND order_status = ?
+      ORDER BY id DESC LIMIT ?
+    `).bind(status, limit);
+  } else {
+    statement = env.DB.prepare(`
+      SELECT id, customer_name, table_number, total_amount_sen,
+        payment_status, order_status, datetime(created_at, '+8 hours') AS created_at_myt
+      FROM orders
+      WHERE is_test = 0
+      ORDER BY id DESC LIMIT ?
+    `).bind(limit);
+  }
+  const result = await statement.all();
+  return result.results || [];
+}
 
 export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
 
-    async fetch(request, env) {
-
-        const url = new URL(request.url);
-
-
-        // ======================================
-        // DATABASE CONNECTION TEST
-        // ======================================
-
-        if (url.pathname === "/api/health") {
-
-            if (request.method !== "GET") {
-
-                return jsonResponse({
-                    success: false,
-                    message: "Method not allowed."
-                }, 405);
-
-            }
-
-            try {
-
-                await env.DB.prepare("SELECT 1").first();
-
-                return jsonResponse({
-
-                    success: true,
-
-                    message: "Urban Bites database connected!"
-
-                });
-
-            } catch (error) {
-
-                console.error("Database health check failed:", error);
-
-                return jsonResponse({
-                    success: false,
-                    message: "Database connection failed."
-                }, 500);
-
-            }
-
-        }
-
-
-        // ======================================
-        // CUSTOMER ORDER API
-        // ======================================
-
-        if (url.pathname === "/api/orders") {
-
-            if (request.method !== "POST") {
-
-                return jsonResponse({
-                    success: false,
-                    message: "Method not allowed."
-                }, 405);
-
-            }
-
-            try {
-
-                return await createOrder(request, env);
-
-            } catch (error) {
-
-                console.error("Order creation failed:", error);
-
-                return jsonResponse({
-                    success: false,
-                    message: "Unable to save your order. Please try again."
-                }, 500);
-
-            }
-
-        }
-
-
-        // ======================================
-        // UNKNOWN API ROUTES
-        // ======================================
-
-        if (url.pathname.startsWith("/api/")) {
-
-            return jsonResponse({
-                success: false,
-                message: "API endpoint not found."
-            }, 404);
-
-        }
-
-
-        // ======================================
-        // EXISTING CUSTOMER WEBSITE
-        // ======================================
-
-        return env.ASSETS.fetch(request);
-
+    if (url.pathname === "/api/health") {
+      if (request.method !== "GET") return jsonResponse({ success: false, message: "Method not allowed." }, 405);
+      try {
+        await env.DB.prepare("SELECT 1").first();
+        return jsonResponse({ success: true, message: "Urban Bites database connected!" });
+      } catch (error) {
+        console.error("Database health check failed:", error);
+        return jsonResponse({ success: false, message: "Database connection failed." }, 500);
+      }
     }
 
+    if (url.pathname === "/api/auth/setup" && request.method === "POST") {
+      try { return await setupOwner(request, env); }
+      catch (error) {
+        console.error("Owner setup failed:", error);
+        return jsonResponse({ success: false, message: "Owner setup could not be completed." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/auth/login" && request.method === "POST") {
+      try { return await loginOwner(request, env); }
+      catch (error) {
+        console.error("Owner login failed:", error);
+        return jsonResponse({ success: false, message: "Login could not be completed. Please try again." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/auth/logout" && request.method === "POST") {
+      try { return await logoutOwner(request, env); }
+      catch (error) {
+        console.error("Owner logout failed:", error);
+        return jsonResponse({ success: false, message: "Logout could not be completed." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/auth/me" && request.method === "GET") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Not signed in." }, 401);
+        return jsonResponse({ success: true, owner: { fullName: owner.full_name, email: owner.email } });
+      } catch (error) {
+        console.error("Owner session check failed:", error);
+        return jsonResponse({ success: false, message: "Could not verify owner session." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/dashboard/overview" && request.method === "GET") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return jsonResponse({ success: true, data: await dashboardOverview(env) });
+      } catch (error) {
+        console.error("Dashboard overview failed:", error);
+        return jsonResponse({ success: false, message: "Could not load dashboard data." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/admin/orders" && request.method === "GET") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return jsonResponse({ success: true, orders: await listOrders(env, url) });
+      } catch (error) {
+        console.error("Owner order list failed:", error);
+        return jsonResponse({ success: false, message: "Could not load orders." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/orders" && request.method === "POST") {
+      try { return await createOrder(request, env); }
+      catch (error) {
+        console.error("Order creation failed:", error);
+        return jsonResponse({ success: false, message: "Unable to save your order. Please try again." }, 500);
+      }
+    }
+
+    if (url.pathname.startsWith("/api/")) {
+      return jsonResponse({ success: false, message: "API endpoint not found." }, 404);
+    }
+
+    return env.ASSETS.fetch(request);
+  }
 };
