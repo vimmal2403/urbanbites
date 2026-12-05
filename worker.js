@@ -1,7 +1,8 @@
 
 // ==========================================
 // URBAN BITES - CLOUDFLARE WORKER
-// Customer ordering + secure owner dashboard
+// CUSTOMER ORDERING + OWNER DASHBOARD
+// PAYMENT MANAGEMENT
 // ==========================================
 
 const JSON_HEADERS = {
@@ -12,11 +13,16 @@ const JSON_HEADERS = {
 
 const SESSION_COOKIE = "__Host-ub_session";
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60;
-
-// CLOUDFLARE WORKERS PBKDF2 LIMIT
 const PBKDF2_ITERATIONS = 100000;
-
 const encoder = new TextEncoder();
+
+const PAYMENT_METHODS = new Set([
+  "cash",
+  "duitnow_qr",
+  "card",
+  "online_banking",
+  "other"
+]);
 
 
 // ==========================================
@@ -32,9 +38,7 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
 
 function bytesToBase64(bytes) {
   let binary = "";
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
+  for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
 }
 
@@ -82,9 +86,40 @@ async function sha256Hex(value) {
   ).join("");
 }
 
+async function readJson(request, maxBytes = 50000) {
+  const contentType = request.headers.get("Content-Type") || "";
+
+  if (!contentType.toLowerCase().includes("application/json")) {
+    return { error: "Content-Type must be application/json." };
+  }
+
+  const text = await request.text();
+
+  if (text.length > maxBytes) {
+    return { error: "Request is too large." };
+  }
+
+  try {
+    const value = JSON.parse(text);
+
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { error: "Invalid request body." };
+    }
+
+    return { value };
+  } catch {
+    return { error: "Invalid JSON request." };
+  }
+}
+
+function isSameOrigin(request) {
+  const origin = request.headers.get("Origin");
+  return Boolean(origin) && origin === new URL(request.url).origin;
+}
+
 
 // ==========================================
-// PASSWORD HASHING
+// PASSWORD SECURITY
 // ==========================================
 
 async function hashPassword(password) {
@@ -107,7 +142,6 @@ async function hashPassword(password) {
 
   return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(new Uint8Array(bits))}`;
 }
-
 
 async function verifyPassword(password, storedHash) {
   try {
@@ -148,9 +182,7 @@ async function verifyPassword(password, storedHash) {
 
     const actual = new Uint8Array(bits);
 
-    if (actual.length !== expected.length) {
-      return false;
-    }
+    if (actual.length !== expected.length) return false;
 
     let difference = 0;
 
@@ -159,7 +191,6 @@ async function verifyPassword(password, storedHash) {
     }
 
     return difference === 0;
-
   } catch {
     return false;
   }
@@ -167,7 +198,7 @@ async function verifyPassword(password, storedHash) {
 
 
 // ==========================================
-// SESSION MANAGEMENT
+// OWNER SESSIONS
 // ==========================================
 
 function getCookie(request, name) {
@@ -196,40 +227,6 @@ function clearSessionCookie() {
   return `${SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
-function isSameOrigin(request) {
-  const origin = request.headers.get("Origin");
-
-  return Boolean(origin) &&
-    origin === new URL(request.url).origin;
-}
-
-async function readJson(request, maxBytes = 50000) {
-  const contentType = request.headers.get("Content-Type") || "";
-
-  if (!contentType.toLowerCase().includes("application/json")) {
-    return { error: "Content-Type must be application/json." };
-  }
-
-  const text = await request.text();
-
-  if (text.length > maxBytes) {
-    return { error: "Request is too large." };
-  }
-
-  try {
-    const value = JSON.parse(text);
-
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      return { error: "Invalid request body." };
-    }
-
-    return { value };
-
-  } catch {
-    return { error: "Invalid JSON request." };
-  }
-}
-
 async function getOwner(request, env) {
   const token = getCookie(request, SESSION_COOKIE);
 
@@ -256,9 +253,10 @@ async function createOwnerSession(env, ownerId) {
   const tokenHash = await sha256Hex(token);
 
   await env.DB.batch([
-    env.DB.prepare(
-      "DELETE FROM owner_sessions WHERE expires_at <= CURRENT_TIMESTAMP"
-    ),
+    env.DB.prepare(`
+      DELETE FROM owner_sessions
+      WHERE expires_at <= CURRENT_TIMESTAMP
+    `),
 
     env.DB.prepare(`
       INSERT INTO owner_sessions (owner_id, token_hash, expires_at)
@@ -271,7 +269,7 @@ async function createOwnerSession(env, ownerId) {
 
 
 // ==========================================
-// LOGIN SECURITY
+// LOGIN RATE LIMITING
 // ==========================================
 
 async function getLoginAttemptKeys(request, email) {
@@ -324,7 +322,7 @@ async function setupOwner(request, env) {
   if (!env.OWNER_SETUP_KEY) {
     return jsonResponse({
       success: false,
-      message: "Owner setup is disabled. Check the OWNER_SETUP_KEY secret in Cloudflare."
+      message: "Owner registration is disabled."
     }, 503);
   }
 
@@ -361,7 +359,7 @@ async function setupOwner(request, env) {
   if (!fullName || fullName.length > 80) {
     return jsonResponse({
       success: false,
-      message: "Enter a valid name."
+      message: "Enter a valid full name."
     }, 400);
   }
 
@@ -390,7 +388,7 @@ async function setupOwner(request, env) {
   if (Number(existing?.total || 0) > 0) {
     return jsonResponse({
       success: false,
-      message: "An owner account already exists. New public owner setup is disabled."
+      message: "An owner account already exists. New public setup is disabled."
     }, 409);
   }
 
@@ -399,10 +397,7 @@ async function setupOwner(request, env) {
   try {
     await env.DB.prepare(`
       INSERT INTO owner_users (
-        email,
-        password_hash,
-        full_name,
-        is_active
+        email, password_hash, full_name, is_active
       )
       VALUES (?, ?, ?, 1)
     `).bind(email, passwordHash, fullName).run();
@@ -412,13 +407,13 @@ async function setupOwner(request, env) {
 
     return jsonResponse({
       success: false,
-      message: "Could not create the owner account. Check the database and email."
+      message: "Could not create owner account. Check database and email."
     }, 409);
   }
 
   return jsonResponse({
     success: true,
-    message: "Owner account created successfully. Remove OWNER_SETUP_KEY from Cloudflare before using the dashboard."
+    message: "Owner account created successfully."
   }, 201);
 }
 
@@ -462,7 +457,7 @@ async function loginOwner(request, env) {
   if (await isLoginRateLimited(env, keys.email, keys.ipHash)) {
     return jsonResponse({
       success: false,
-      message: "Too many login attempts. Wait 15 minutes before trying again."
+      message: "Too many login attempts. Wait 15 minutes."
     }, 429);
   }
 
@@ -587,7 +582,7 @@ async function createOrder(request, env) {
   ) {
     return jsonResponse({
       success: false,
-      message: "Your order contains an invalid number of items."
+      message: "Invalid number of order items."
     }, 400);
   }
 
@@ -608,8 +603,7 @@ async function createOrder(request, env) {
       }, 400);
     }
 
-    const remarks = item.remarks === undefined || item.remarks === null
-      ? "" : item.remarks;
+    const remarks = item.remarks == null ? "" : item.remarks;
 
     if (typeof remarks !== "string" || remarks.length > 200) {
       return jsonResponse({
@@ -642,7 +636,7 @@ async function createOrder(request, env) {
   if (menuMap.size !== uniqueIds.length) {
     return jsonResponse({
       success: false,
-      message: "Some menu items are unavailable. Please refresh your menu."
+      message: "Some menu items are unavailable. Refresh your menu."
     }, 409);
   }
 
@@ -652,15 +646,14 @@ async function createOrder(request, env) {
   for (const submitted of submittedItems) {
     const menuItem = menuMap.get(submitted.id);
     const unitPriceSen = Number(menuItem.price_sen);
-
-    if (!Number.isSafeInteger(unitPriceSen) || unitPriceSen <= 0) {
-      throw new Error("Invalid menu price in database.");
-    }
-
     const subtotalSen = unitPriceSen * submitted.quantity;
 
+    if (!Number.isSafeInteger(unitPriceSen) || unitPriceSen <= 0) {
+      throw new Error("Invalid menu price.");
+    }
+
     if (!Number.isSafeInteger(subtotalSen)) {
-      throw new Error("Order subtotal is too large.");
+      throw new Error("Invalid order subtotal.");
     }
 
     totalAmountSen += subtotalSen;
@@ -724,11 +717,10 @@ async function createOrder(request, env) {
   ];
 
   const results = await env.DB.batch(statements);
-
   const orderId = Number(results[0]?.meta?.last_row_id);
 
   if (!Number.isSafeInteger(orderId) || orderId < 1) {
-    throw new Error("Could not retrieve the saved order ID.");
+    throw new Error("Could not retrieve saved order ID.");
   }
 
   return jsonResponse({
@@ -744,7 +736,7 @@ async function createOrder(request, env) {
 
 
 // ==========================================
-// DASHBOARD OVERVIEW DATA
+// DASHBOARD OVERVIEW
 // ==========================================
 
 async function dashboardOverview(env) {
@@ -753,37 +745,21 @@ async function dashboardOverview(env) {
     env.DB.prepare(`
       SELECT
         COUNT(*) AS order_count,
-        COALESCE(
-          SUM(
-            CASE
-              WHEN payment_status = 'paid'
-                AND order_status <> 'cancelled'
-              THEN total_amount_sen
-              ELSE 0
-            END
-          ),
-          0
-        ) AS paid_sales_sen,
-
+        COALESCE(SUM(
+          CASE WHEN payment_status = 'paid'
+            AND order_status <> 'cancelled'
+          THEN total_amount_sen ELSE 0 END
+        ), 0) AS paid_sales_sen,
         SUM(
-          CASE
-            WHEN order_status IN ('pending', 'preparing')
-            THEN 1
-            ELSE 0
-          END
+          CASE WHEN order_status IN ('pending', 'preparing')
+          THEN 1 ELSE 0 END
         ) AS pending_orders,
-
         SUM(
-          CASE
-            WHEN payment_status <> 'paid'
-              AND order_status <> 'cancelled'
-            THEN 1
-            ELSE 0
-          END
+          CASE WHEN payment_status <> 'paid'
+            AND order_status <> 'cancelled'
+          THEN 1 ELSE 0 END
         ) AS unpaid_orders
-
       FROM orders
-
       WHERE is_test = 0
         AND date(datetime(created_at, '+8 hours')) = date('now', '+8 hours')
         AND order_status <> 'cancelled'
@@ -792,21 +768,12 @@ async function dashboardOverview(env) {
     env.DB.prepare(`
       SELECT
         COUNT(*) AS order_count,
-
-        COALESCE(
-          SUM(
-            CASE
-              WHEN payment_status = 'paid'
-                AND order_status <> 'cancelled'
-              THEN total_amount_sen
-              ELSE 0
-            END
-          ),
-          0
-        ) AS paid_sales_sen
-
+        COALESCE(SUM(
+          CASE WHEN payment_status = 'paid'
+            AND order_status <> 'cancelled'
+          THEN total_amount_sen ELSE 0 END
+        ), 0) AS paid_sales_sen
       FROM orders
-
       WHERE is_test = 0
         AND date(datetime(created_at, '+8 hours')) >= date('now', '+8 hours', 'start of month')
         AND date(datetime(created_at, '+8 hours')) <= date('now', '+8 hours')
@@ -816,27 +783,16 @@ async function dashboardOverview(env) {
     env.DB.prepare(`
       SELECT
         date(datetime(created_at, '+8 hours')) AS day,
-
-        COALESCE(
-          SUM(
-            CASE
-              WHEN payment_status = 'paid'
-                AND order_status <> 'cancelled'
-              THEN total_amount_sen
-              ELSE 0
-            END
-          ),
-          0
-        ) AS paid_sales_sen,
-
+        COALESCE(SUM(
+          CASE WHEN payment_status = 'paid'
+            AND order_status <> 'cancelled'
+          THEN total_amount_sen ELSE 0 END
+        ), 0) AS paid_sales_sen,
         COUNT(*) AS order_count
-
       FROM orders
-
       WHERE is_test = 0
         AND date(datetime(created_at, '+8 hours')) >= date('now', '+8 hours', '-6 days')
         AND date(datetime(created_at, '+8 hours')) <= date('now', '+8 hours')
-
       GROUP BY date(datetime(created_at, '+8 hours'))
       ORDER BY day ASC
     `).all(),
@@ -850,9 +806,7 @@ async function dashboardOverview(env) {
         payment_status,
         order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
-
       FROM orders
-
       WHERE is_test = 0
       ORDER BY id DESC
       LIMIT 8
@@ -867,20 +821,16 @@ async function dashboardOverview(env) {
       pendingOrders: Number(today?.pending_orders || 0),
       unpaidOrders: Number(today?.unpaid_orders || 0)
     },
-
     month: {
       orderCount: Number(month?.order_count || 0),
       paidSalesSen: Number(month?.paid_sales_sen || 0)
     },
-
     week: (week.results || []).map(row => ({
       day: row.day,
       paidSalesSen: Number(row.paid_sales_sen || 0),
       orderCount: Number(row.order_count || 0)
     })),
-
     recentOrders: recent.results || [],
-
     financeNote: "Revenue includes paid, non-cancelled orders only. Expenses and profit are not enabled until finance records are added."
   };
 }
@@ -899,11 +849,7 @@ async function listOrders(env, url) {
   ]);
 
   const status = url.searchParams.get("status") || "all";
-
-  const rawLimit = Number(
-    url.searchParams.get("limit") || 50
-  );
-
+  const rawLimit = Number(url.searchParams.get("limit") || 50);
   const limit = Number.isInteger(rawLimit)
     ? Math.min(Math.max(rawLimit, 1), 100)
     : 50;
@@ -911,51 +857,489 @@ async function listOrders(env, url) {
   let statement;
 
   if (status !== "all" && allowedStatuses.has(status)) {
-
     statement = env.DB.prepare(`
       SELECT
-        id,
-        customer_name,
-        table_number,
-        total_amount_sen,
-        payment_status,
-        order_status,
+        id, customer_name, table_number, total_amount_sen,
+        payment_status, order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
-
       FROM orders
-
-      WHERE is_test = 0
-        AND order_status = ?
-
+      WHERE is_test = 0 AND order_status = ?
       ORDER BY id DESC
       LIMIT ?
     `).bind(status, limit);
-
   } else {
-
     statement = env.DB.prepare(`
       SELECT
-        id,
-        customer_name,
-        table_number,
-        total_amount_sen,
-        payment_status,
-        order_status,
+        id, customer_name, table_number, total_amount_sen,
+        payment_status, order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
-
       FROM orders
-
       WHERE is_test = 0
-
       ORDER BY id DESC
       LIMIT ?
     `).bind(limit);
-
   }
 
   const result = await statement.all();
-
   return result.results || [];
+}
+
+
+// ==========================================
+// PAYMENT MANAGEMENT - DATA
+// ==========================================
+
+async function getPayments(env, url) {
+  const status = url.searchParams.get("status") || "all";
+  const method = url.searchParams.get("method") || "all";
+  const rawLimit = Number(url.searchParams.get("limit") || 100);
+  const limit = Number.isInteger(rawLimit)
+    ? Math.min(Math.max(rawLimit, 1), 200)
+    : 100;
+
+  const statuses = new Set(["all", "paid", "unpaid", "refunded"]);
+
+  if (!statuses.has(status)) {
+    throw new Error("Invalid payment status filter.");
+  }
+
+  if (method !== "all" && !PAYMENT_METHODS.has(method)) {
+    throw new Error("Invalid payment method filter.");
+  }
+
+  const [totals, outstanding, orderCount] = await Promise.all([
+
+    env.DB.prepare(`
+      SELECT
+        COALESCE(SUM(
+          CASE WHEN p.transaction_type = 'payment'
+          THEN p.amount_sen ELSE 0 END
+        ), 0) AS gross_paid_sen,
+
+        COALESCE(SUM(
+          CASE WHEN p.transaction_type = 'refund'
+          THEN p.amount_sen ELSE 0 END
+        ), 0) AS refunded_sen
+
+      FROM payment_transactions p
+      INNER JOIN orders o ON o.id = p.order_id
+      WHERE o.is_test = 0
+    `).first(),
+
+    env.DB.prepare(`
+      SELECT COALESCE(SUM(total_amount_sen), 0) AS outstanding_sen
+      FROM orders
+      WHERE is_test = 0
+        AND payment_status = 'unpaid'
+        AND order_status <> 'cancelled'
+    `).first(),
+
+    env.DB.prepare(`
+      SELECT
+        SUM(CASE WHEN payment_status = 'paid' THEN 1 ELSE 0 END) AS paid_count,
+        SUM(CASE WHEN payment_status = 'unpaid' THEN 1 ELSE 0 END) AS unpaid_count,
+        SUM(CASE WHEN payment_status = 'refunded' THEN 1 ELSE 0 END) AS refunded_count
+      FROM orders
+      WHERE is_test = 0
+    `).first()
+
+  ]);
+
+  let where = "o.is_test = 0";
+  const params = [];
+
+  if (status !== "all") {
+    where += " AND o.payment_status = ?";
+    params.push(status);
+  }
+
+  if (method !== "all") {
+    where += " AND o.payment_method = ?";
+    params.push(method);
+  }
+
+  const orderResult = await env.DB.prepare(`
+    SELECT
+      o.id,
+      o.customer_name,
+      o.customer_phone,
+      o.table_number,
+      o.total_amount_sen,
+      o.payment_method,
+      o.payment_status,
+      o.order_status,
+      datetime(o.created_at, '+8 hours') AS created_at_myt,
+
+      COALESCE((
+        SELECT SUM(amount_sen)
+        FROM payment_transactions
+        WHERE order_id = o.id
+          AND transaction_type = 'payment'
+      ), 0) AS payment_total_sen,
+
+      COALESCE((
+        SELECT SUM(amount_sen)
+        FROM payment_transactions
+        WHERE order_id = o.id
+          AND transaction_type = 'refund'
+      ), 0) AS refund_total_sen
+
+    FROM orders o
+    WHERE ${where}
+    ORDER BY o.id DESC
+    LIMIT ?
+  `).bind(...params, limit).all();
+
+  const transactionResult = await env.DB.prepare(`
+    SELECT
+      p.id,
+      p.order_id,
+      p.transaction_type,
+      p.amount_sen,
+      p.payment_method,
+      p.reference,
+      p.notes,
+      o.customer_name,
+      datetime(p.created_at, '+8 hours') AS created_at_myt
+
+    FROM payment_transactions p
+    INNER JOIN orders o ON o.id = p.order_id
+    WHERE o.is_test = 0
+    ORDER BY p.id DESC
+    LIMIT 50
+  `).all();
+
+  const grossPaid = Number(totals?.gross_paid_sen || 0);
+  const refunds = Number(totals?.refunded_sen || 0);
+
+  return {
+    summary: {
+      grossPaidSen: grossPaid,
+      refundedSen: refunds,
+      netCollectedSen: grossPaid - refunds,
+      outstandingSen: Number(outstanding?.outstanding_sen || 0),
+      paidCount: Number(orderCount?.paid_count || 0),
+      unpaidCount: Number(orderCount?.unpaid_count || 0),
+      refundedCount: Number(orderCount?.refunded_count || 0)
+    },
+    orders: orderResult.results || [],
+    transactions: transactionResult.results || []
+  };
+}
+
+
+// ==========================================
+// PAYMENT MANAGEMENT - RECORD PAYMENT
+// ==========================================
+
+async function recordPayment(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({
+      success: false,
+      message: "Request origin could not be verified."
+    }, 403);
+  }
+
+  const parsed = await readJson(request);
+
+  if (parsed.error) {
+    return jsonResponse({
+      success: false,
+      message: parsed.error
+    }, 400);
+  }
+
+  const body = parsed.value;
+  const orderId = Number(body.orderId);
+  const amountSen = Number(body.amountSen);
+  const type = body.transactionType;
+
+  const method = typeof body.paymentMethod === "string"
+    ? body.paymentMethod : "";
+
+  const reference = typeof body.reference === "string"
+    ? body.reference.trim() : "";
+
+  const notes = typeof body.notes === "string"
+    ? body.notes.trim() : "";
+
+  if (!Number.isSafeInteger(orderId) || orderId < 1) {
+    return jsonResponse({
+      success: false,
+      message: "Invalid order ID."
+    }, 400);
+  }
+
+  if (!Number.isSafeInteger(amountSen) || amountSen <= 0) {
+    return jsonResponse({
+      success: false,
+      message: "Enter a valid amount."
+    }, 400);
+  }
+
+  if (reference.length > 100 || notes.length > 500) {
+    return jsonResponse({
+      success: false,
+      message: "Reference or notes are too long."
+    }, 400);
+  }
+
+  if (type !== "payment" && type !== "refund") {
+    return jsonResponse({
+      success: false,
+      message: "Invalid transaction type."
+    }, 400);
+  }
+
+  if (method && !PAYMENT_METHODS.has(method)) {
+    return jsonResponse({
+      success: false,
+      message: "Invalid payment method."
+    }, 400);
+  }
+
+  const order = await env.DB.prepare(`
+    SELECT id, total_amount_sen, payment_status, order_status, payment_method
+    FROM orders
+    WHERE id = ? AND is_test = 0
+    LIMIT 1
+  `).bind(orderId).first();
+
+  if (!order) {
+    return jsonResponse({
+      success: false,
+      message: "Order not found."
+    }, 404);
+  }
+
+  // --------------------------------------
+  // RECORD A FULL PAYMENT
+  // --------------------------------------
+
+  if (type === "payment") {
+    if (!PAYMENT_METHODS.has(method)) {
+      return jsonResponse({
+        success: false,
+        message: "Select a valid payment method."
+      }, 400);
+    }
+
+    if (order.order_status === "cancelled") {
+      return jsonResponse({
+        success: false,
+        message: "A cancelled order cannot be paid."
+      }, 409);
+    }
+
+    if (order.payment_status !== "unpaid") {
+      return jsonResponse({
+        success: false,
+        message: "This order is not currently unpaid."
+      }, 409);
+    }
+
+    if (amountSen !== Number(order.total_amount_sen)) {
+      return jsonResponse({
+        success: false,
+        message: "For now, payment must match the full order total."
+      }, 400);
+    }
+
+    try {
+      const results = await env.DB.batch([
+
+        env.DB.prepare(`
+          INSERT INTO payment_transactions (
+            order_id,
+            transaction_type,
+            amount_sen,
+            payment_method,
+            reference,
+            notes,
+            recorded_by
+          )
+          SELECT ?, 'payment', ?, ?, ?, ?, ?
+          WHERE EXISTS (
+            SELECT 1 FROM orders
+            WHERE id = ?
+              AND is_test = 0
+              AND payment_status = 'unpaid'
+              AND order_status <> 'cancelled'
+              AND total_amount_sen = ?
+          )
+        `).bind(
+          orderId,
+          amountSen,
+          method,
+          reference || null,
+          notes || null,
+          owner.id,
+          orderId,
+          amountSen
+        ),
+
+        env.DB.prepare(`
+          UPDATE orders
+          SET payment_status = 'paid',
+              payment_method = ?
+          WHERE id = ?
+            AND is_test = 0
+            AND payment_status = 'unpaid'
+            AND order_status <> 'cancelled'
+            AND total_amount_sen = ?
+        `).bind(method, orderId, amountSen)
+
+      ]);
+
+      if (Number(results[0]?.meta?.changes || 0) !== 1) {
+        return jsonResponse({
+          success: false,
+          message: "Payment was not recorded. The order may have changed or already been paid."
+        }, 409);
+      }
+
+      return jsonResponse({
+        success: true,
+        message: "Payment recorded successfully."
+      }, 201);
+
+    } catch (error) {
+      console.error("Payment recording failed:", error);
+
+      return jsonResponse({
+        success: false,
+        message: "Payment could not be recorded. Check whether it already exists."
+      }, 409);
+    }
+  }
+
+
+  // --------------------------------------
+  // RECORD A REFUND
+  // --------------------------------------
+
+  if (
+    order.payment_status !== "paid" &&
+    order.payment_status !== "refunded"
+  ) {
+    return jsonResponse({
+      success: false,
+      message: "Only paid orders can be refunded."
+    }, 409);
+  }
+
+  const paidResult = await env.DB.prepare(`
+    SELECT
+      COALESCE(SUM(
+        CASE WHEN transaction_type = 'payment'
+        THEN amount_sen ELSE 0 END
+      ), 0) AS paid_sen,
+
+      COALESCE(SUM(
+        CASE WHEN transaction_type = 'refund'
+        THEN amount_sen ELSE 0 END
+      ), 0) AS refunded_sen
+
+    FROM payment_transactions
+    WHERE order_id = ?
+  `).bind(orderId).first();
+
+  const paidSen = Number(paidResult?.paid_sen || 0);
+  const refundedSen = Number(paidResult?.refunded_sen || 0);
+  const refundableSen = paidSen - refundedSen;
+
+  if (paidSen <= 0) {
+    return jsonResponse({
+      success: false,
+      message: "No recorded payment exists for this order. A refund cannot be recorded."
+    }, 409);
+  }
+
+  if (amountSen > refundableSen) {
+    return jsonResponse({
+      success: false,
+      message: "Refund exceeds the remaining refundable amount."
+    }, 400);
+  }
+
+  const results = await env.DB.batch([
+
+    env.DB.prepare(`
+      INSERT INTO payment_transactions (
+        order_id,
+        transaction_type,
+        amount_sen,
+        payment_method,
+        reference,
+        notes,
+        recorded_by
+      )
+      SELECT ?, 'refund', ?, ?, ?, ?, ?
+      WHERE EXISTS (
+        SELECT 1 FROM orders
+        WHERE id = ?
+          AND is_test = 0
+          AND payment_status IN ('paid', 'refunded')
+      )
+      AND ? <= (
+        SELECT
+          COALESCE(SUM(
+            CASE
+              WHEN transaction_type = 'payment' THEN amount_sen
+              WHEN transaction_type = 'refund' THEN -amount_sen
+              ELSE 0
+            END
+          ), 0)
+        FROM payment_transactions
+        WHERE order_id = ?
+      )
+    `).bind(
+      orderId,
+      amountSen,
+      method || null,
+      reference || null,
+      notes || null,
+      owner.id,
+      orderId,
+      amountSen,
+      orderId
+    ),
+
+    env.DB.prepare(`
+      UPDATE orders
+      SET payment_status = CASE
+        WHEN (
+          SELECT COALESCE(SUM(amount_sen), 0)
+          FROM payment_transactions
+          WHERE order_id = ?
+            AND transaction_type = 'refund'
+        ) >= (
+          SELECT COALESCE(SUM(amount_sen), 0)
+          FROM payment_transactions
+          WHERE order_id = ?
+            AND transaction_type = 'payment'
+        )
+        THEN 'refunded'
+        ELSE 'paid'
+      END
+      WHERE id = ?
+        AND is_test = 0
+        AND payment_status IN ('paid', 'refunded')
+    `).bind(orderId, orderId, orderId)
+
+  ]);
+
+  if (Number(results[0]?.meta?.changes || 0) !== 1) {
+    return jsonResponse({
+      success: false,
+      message: "Refund could not be recorded. Check the remaining refundable amount."
+    }, 409);
+  }
+
+  return jsonResponse({
+    success: true,
+    message: "Refund recorded successfully."
+  }, 201);
 }
 
 
@@ -967,19 +1351,8 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-
-    // --------------------------------------
-    // DATABASE CONNECTION TEST
-    // --------------------------------------
-
-    if (url.pathname === "/api/health") {
-      if (request.method !== "GET") {
-        return jsonResponse({
-          success: false,
-          message: "Method not allowed."
-        }, 405);
-      }
-
+    // DATABASE HEALTH CHECK
+    if (url.pathname === "/api/health" && request.method === "GET") {
       try {
         await env.DB.prepare("SELECT 1").first();
 
@@ -987,9 +1360,8 @@ export default {
           success: true,
           message: "Urban Bites database connected!"
         });
-
       } catch (error) {
-        console.error("Database health check failed:", error);
+        console.error("Health check failed:", error);
 
         return jsonResponse({
           success: false,
@@ -998,62 +1370,38 @@ export default {
       }
     }
 
-
-    // --------------------------------------
-    // FIRST OWNER ACCOUNT SETUP
-    // --------------------------------------
-
-    if (
-      url.pathname === "/api/auth/setup" &&
-      request.method === "POST"
-    ) {
+    // FIRST OWNER SETUP
+    if (url.pathname === "/api/auth/setup" && request.method === "POST") {
       try {
         return await setupOwner(request, env);
-
       } catch (error) {
         console.error("Owner setup failed:", error);
 
         return jsonResponse({
           success: false,
-          message: "Owner setup could not be completed. Check Cloudflare Worker logs."
+          message: "Owner setup could not be completed."
         }, 500);
       }
     }
 
-
-    // --------------------------------------
     // OWNER LOGIN
-    // --------------------------------------
-
-    if (
-      url.pathname === "/api/auth/login" &&
-      request.method === "POST"
-    ) {
+    if (url.pathname === "/api/auth/login" && request.method === "POST") {
       try {
         return await loginOwner(request, env);
-
       } catch (error) {
         console.error("Owner login failed:", error);
 
         return jsonResponse({
           success: false,
-          message: "Login could not be completed. Please try again."
+          message: "Login could not be completed."
         }, 500);
       }
     }
 
-
-    // --------------------------------------
     // OWNER LOGOUT
-    // --------------------------------------
-
-    if (
-      url.pathname === "/api/auth/logout" &&
-      request.method === "POST"
-    ) {
+    if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       try {
         return await logoutOwner(request, env);
-
       } catch (error) {
         console.error("Owner logout failed:", error);
 
@@ -1064,15 +1412,8 @@ export default {
       }
     }
 
-
-    // --------------------------------------
-    // CHECK CURRENT OWNER SESSION
-    // --------------------------------------
-
-    if (
-      url.pathname === "/api/auth/me" &&
-      request.method === "GET"
-    ) {
+    // CHECK OWNER SESSION
+    if (url.pathname === "/api/auth/me" && request.method === "GET") {
       try {
         const owner = await getOwner(request, env);
 
@@ -1090,9 +1431,8 @@ export default {
             email: owner.email
           }
         });
-
       } catch (error) {
-        console.error("Owner session check failed:", error);
+        console.error("Session check failed:", error);
 
         return jsonResponse({
           success: false,
@@ -1101,11 +1441,7 @@ export default {
       }
     }
 
-
-    // --------------------------------------
     // DASHBOARD OVERVIEW
-    // --------------------------------------
-
     if (
       url.pathname === "/api/dashboard/overview" &&
       request.method === "GET"
@@ -1124,9 +1460,8 @@ export default {
           success: true,
           data: await dashboardOverview(env)
         });
-
       } catch (error) {
-        console.error("Dashboard overview failed:", error);
+        console.error("Dashboard failed:", error);
 
         return jsonResponse({
           success: false,
@@ -1135,11 +1470,7 @@ export default {
       }
     }
 
-
-    // --------------------------------------
     // OWNER ORDER HISTORY
-    // --------------------------------------
-
     if (
       url.pathname === "/api/admin/orders" &&
       request.method === "GET"
@@ -1158,9 +1489,8 @@ export default {
           success: true,
           orders: await listOrders(env, url)
         });
-
       } catch (error) {
-        console.error("Owner order list failed:", error);
+        console.error("Order list failed:", error);
 
         return jsonResponse({
           success: false,
@@ -1169,18 +1499,65 @@ export default {
       }
     }
 
-
-    // --------------------------------------
-    // CUSTOMER ORDER API
-    // --------------------------------------
-
+    // VIEW PAYMENT MANAGEMENT
     if (
-      url.pathname === "/api/orders" &&
+      url.pathname === "/api/admin/payments" &&
+      request.method === "GET"
+    ) {
+      try {
+        const owner = await getOwner(request, env);
+
+        if (!owner) {
+          return jsonResponse({
+            success: false,
+            message: "Please sign in."
+          }, 401);
+        }
+
+        return jsonResponse({
+          success: true,
+          data: await getPayments(env, url)
+        });
+      } catch (error) {
+        console.error("Payment listing failed:", error);
+
+        return jsonResponse({
+          success: false,
+          message: "Could not load payment records."
+        }, 500);
+      }
+    }
+
+    // RECORD PAYMENT OR REFUND
+    if (
+      url.pathname === "/api/admin/payments" &&
       request.method === "POST"
     ) {
       try {
-        return await createOrder(request, env);
+        const owner = await getOwner(request, env);
 
+        if (!owner) {
+          return jsonResponse({
+            success: false,
+            message: "Please sign in."
+          }, 401);
+        }
+
+        return await recordPayment(request, env, owner);
+      } catch (error) {
+        console.error("Payment transaction failed:", error);
+
+        return jsonResponse({
+          success: false,
+          message: "Payment transaction could not be completed."
+        }, 500);
+      }
+    }
+
+    // CUSTOMER ORDER API
+    if (url.pathname === "/api/orders" && request.method === "POST") {
+      try {
+        return await createOrder(request, env);
       } catch (error) {
         console.error("Order creation failed:", error);
 
@@ -1191,11 +1568,7 @@ export default {
       }
     }
 
-
-    // --------------------------------------
-    // UNKNOWN API ROUTES
-    // --------------------------------------
-
+    // UNKNOWN API
     if (url.pathname.startsWith("/api/")) {
       return jsonResponse({
         success: false,
@@ -1203,11 +1576,7 @@ export default {
       }, 404);
     }
 
-
-    // --------------------------------------
-    // SERVE CUSTOMER WEBSITE AND DASHBOARD
-    // --------------------------------------
-
+    // WEBSITE AND DASHBOARD ASSETS
     return env.ASSETS.fetch(request);
   }
 };
