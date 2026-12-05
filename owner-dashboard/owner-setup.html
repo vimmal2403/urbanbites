@@ -1,0 +1,131 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="robots" content="noindex, nofollow">
+
+    <title>Owner Registration | Urban Bites</title>
+
+    <link rel="stylesheet" href="admin.css">
+    <script src="owner-setup.js" defer></script>
+</head>
+
+<body>
+
+    <main class="auth-screen">
+
+        <section class="auth-card">
+
+            <div class="brand-mark">UB</div>
+
+            <p class="eyebrow">
+                RESTAURANT MANAGEMENT SYSTEM
+            </p>
+
+            <h1>Create Owner Account</h1>
+
+            <p class="muted">
+                Set up your first Urban Bites administrator account.
+            </p>
+
+            <form id="setup-form" class="form-stack">
+
+                <label for="setup-key">
+                    Setup security key
+                </label>
+
+                <input
+                    id="setup-key"
+                    name="setupKey"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="Enter your setup key"
+                    required
+                >
+
+                <label for="full-name">
+                    Full name
+                </label>
+
+                <input
+                    id="full-name"
+                    name="fullName"
+                    type="text"
+                    maxlength="80"
+                    autocomplete="name"
+                    placeholder="Your full name"
+                    required
+                >
+
+                <label for="owner-email">
+                    Email address
+                </label>
+
+                <input
+                    id="owner-email"
+                    name="email"
+                    type="email"
+                    maxlength="254"
+                    autocomplete="email"
+                    placeholder="owner@example.com"
+                    required
+                >
+
+                <label for="owner-password">
+                    Password
+                </label>
+
+                <input
+                    id="owner-password"
+                    name="password"
+                    type="password"
+                    minlength="12"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    placeholder="Minimum 12 characters"
+                    required
+                >
+
+                <label for="confirm-password">
+                    Confirm password
+                </label>
+
+                <input
+                    id="confirm-password"
+                    name="confirmPassword"
+                    type="password"
+                    minlength="12"
+                    maxlength="128"
+                    autocomplete="new-password"
+                    placeholder="Enter your password again"
+                    required
+                >
+
+                <button
+                    class="button button-primary"
+                    id="setup-button"
+                    type="submit"
+                >
+                    Create Owner Account
+                </button>
+
+                <p
+                    id="setup-message"
+                    class="form-message"
+                    role="alert"
+                ></p>
+
+            </form>
+
+            <a class="subtle-link" href="admin.html">
+                ← Back to Owner Login
+            </a>
+
+        </section>
+
+    </main>
+
+</body>
+</html>
