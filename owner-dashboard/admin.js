@@ -1,7 +1,7 @@
 
 // ==========================================
 // URBAN BITES - OWNER DASHBOARD
-// Dashboard + Orders + Payment Management
+// DASHBOARD + ORDERS + PAYMENTS + FINANCE
 // ==========================================
 
 "use strict";
@@ -12,7 +12,9 @@ const API = {
     me: "/api/auth/me",
     overview: "/api/dashboard/overview",
     orders: "/api/admin/orders",
-    payments: "/api/admin/payments"
+    payments: "/api/admin/payments",
+    finance: "/api/admin/finance",
+    expenses: "/api/admin/finance/expenses"
 };
 
 const pageNames = {
@@ -35,11 +37,27 @@ const PAYMENT_METHODS = {
     other: "Other"
 };
 
+const EXPENSE_CATEGORIES = {
+    ingredients: "Ingredients",
+    rent: "Rent",
+    utilities: "Utilities",
+    salary: "Salary",
+    equipment: "Equipment",
+    maintenance: "Maintenance",
+    packaging: "Packaging",
+    delivery: "Delivery",
+    marketing: "Marketing",
+    other: "Other"
+};
+
 let currentOwner = null;
 let currentPage = "dashboard";
+
 let orderFilter = "all";
 let paymentStatusFilter = "all";
 let paymentMethodFilter = "all";
+let financePeriod = "month";
+
 let currentPaymentOrders = [];
 
 const loginView = document.getElementById("login-view");
@@ -94,9 +112,19 @@ function parseRMToSen(value) {
 function formatDate(value) {
     if (!value) return "—";
 
-    const date = new Date(
-        String(value).replace(" ", "T") + "+08:00"
-    );
+    let dateText = String(value);
+
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateText)) {
+        dateText += "T00:00:00";
+    } else {
+        dateText = dateText.replace(" ", "T");
+    }
+
+    if (!/(Z|[+-]\d{2}:\d{2})$/.test(dateText)) {
+        dateText += "+08:00";
+    }
+
+    const date = new Date(dateText);
 
     if (Number.isNaN(date.getTime())) return "—";
 
@@ -111,8 +139,18 @@ function formatDate(value) {
     }).format(date);
 }
 
+function todayMY() {
+    return new Date(Date.now() + 8 * 60 * 60 * 1000)
+        .toISOString()
+        .slice(0, 10);
+}
+
 function methodName(method) {
     return PAYMENT_METHODS[method] || method || "Not recorded";
+}
+
+function categoryName(category) {
+    return EXPENSE_CATEGORIES[category] || category || "Other";
 }
 
 async function apiRequest(url, options = {}) {
@@ -148,7 +186,7 @@ function showMessage(element, message) {
 
 
 // ==========================================
-// LOGIN
+// OWNER LOGIN
 // ==========================================
 
 function showLogin(message = "") {
@@ -221,7 +259,7 @@ loginForm.addEventListener("submit", async function(event) {
 
 
 // ==========================================
-// LOGOUT
+// OWNER LOGOUT
 // ==========================================
 
 document.getElementById("logout-button")
@@ -287,6 +325,11 @@ function navigateTo(page) {
         return;
     }
 
+    if (page === "finance") {
+        loadFinance();
+        return;
+    }
+
     renderComingSoon(page);
 }
 
@@ -302,7 +345,7 @@ document.getElementById("mobile-menu")
 
 
 // ==========================================
-// DASHBOARD
+// MAIN DASHBOARD
 // ==========================================
 
 async function loadDashboard() {
@@ -407,9 +450,7 @@ function renderDashboard(data) {
                     Today's Paid Sales
                     <span class="metric-symbol">RM</span>
                 </div>
-                <div class="metric-value">
-                    ${formatRM(today.paidSalesSen)}
-                </div>
+                <div class="metric-value">${formatRM(today.paidSalesSen)}</div>
                 <div class="metric-note">Collected revenue today</div>
             </article>
 
@@ -418,9 +459,7 @@ function renderDashboard(data) {
                     Today's Orders
                     <span class="metric-symbol">▤</span>
                 </div>
-                <div class="metric-value">
-                    ${Number(today.orderCount || 0)}
-                </div>
+                <div class="metric-value">${Number(today.orderCount || 0)}</div>
                 <div class="metric-note">Non-cancelled orders</div>
             </article>
 
@@ -429,9 +468,7 @@ function renderDashboard(data) {
                     Monthly Paid Sales
                     <span class="metric-symbol">↗</span>
                 </div>
-                <div class="metric-value">
-                    ${formatRM(month.paidSalesSen)}
-                </div>
+                <div class="metric-value">${formatRM(month.paidSalesSen)}</div>
                 <div class="metric-note">Current month's collected revenue</div>
             </article>
 
@@ -440,9 +477,7 @@ function renderDashboard(data) {
                     Pending Orders
                     <span class="metric-symbol">◷</span>
                 </div>
-                <div class="metric-value">
-                    ${Number(today.pendingOrders || 0)}
-                </div>
+                <div class="metric-value">${Number(today.pendingOrders || 0)}</div>
                 <div class="metric-note">Awaiting completion</div>
             </article>
         </section>
@@ -457,7 +492,10 @@ function renderDashboard(data) {
             </article>
 
             <article class="panel">
-                <div class="panel-header"><h3>Order Summary</h3></div>
+                <div class="panel-header">
+                    <h3>Order Summary</h3>
+                </div>
+
                 <div class="status-summary">
                     <div class="summary-row">
                         <span>Today's orders</span>
@@ -476,6 +514,7 @@ function renderDashboard(data) {
                         <strong>${Number(month.orderCount || 0)}</strong>
                     </div>
                 </div>
+
                 <div class="finance-note">
                     ${escapeHTML(data.financeNote || "")}
                 </div>
@@ -489,6 +528,7 @@ function renderDashboard(data) {
                     View all orders →
                 </button>
             </div>
+
             <div class="table-wrap">
                 <table>
                     <thead>
@@ -588,6 +628,7 @@ function renderOrders(orders) {
         <article class="panel">
             <div class="panel-header">
                 <h3>Order History (${orders.length})</h3>
+
                 <select id="order-filter"
                     aria-label="Filter orders"
                     style="padding:9px;border:1px solid #e5eaf0;border-radius:8px;background:white">
@@ -656,22 +697,14 @@ async function loadPayments() {
         }
 
         currentPaymentOrders = result.data.orders || [];
-
         renderPayments(result.data);
 
     } catch (error) {
         pageContent.innerHTML = `
-            <div class="error-state">
-                ${escapeHTML(error.message)}
-            </div>
+            <div class="error-state">${escapeHTML(error.message)}</div>
         `;
     }
 }
-
-
-// ==========================================
-// PAYMENT DASHBOARD DISPLAY
-// ==========================================
 
 function renderPayments(data) {
     if (currentPage !== "payments") return;
@@ -702,8 +735,7 @@ function renderPayments(data) {
                     </button>
                 `;
             } else if (
-                (order.payment_status === "paid" ||
-                 order.payment_status === "refunded") &&
+                ["paid", "refunded"].includes(order.payment_status) &&
                 remaining > 0
             ) {
                 action = `
@@ -713,8 +745,6 @@ function renderPayments(data) {
                         Record refund
                     </button>
                 `;
-            } else if (order.payment_status === "refunded") {
-                action = `<span class="status refunded">Fully refunded</span>`;
             } else {
                 action = `<span class="muted">No action</span>`;
             }
@@ -770,51 +800,27 @@ function renderPayments(data) {
 
         <section class="metric-grid">
             <article class="metric-card">
-                <div class="metric-top">
-                    Net Collected
-                    <span class="metric-symbol">RM</span>
-                </div>
-                <div class="metric-value">
-                    ${formatRM(summary.netCollectedSen)}
-                </div>
-                <div class="metric-note">
-                    Payments minus recorded refunds
-                </div>
+                <div class="metric-top">Net Collected <span class="metric-symbol">RM</span></div>
+                <div class="metric-value">${formatRM(summary.netCollectedSen)}</div>
+                <div class="metric-note">Payments minus refunds</div>
             </article>
 
             <article class="metric-card">
-                <div class="metric-top">
-                    Outstanding
-                    <span class="metric-symbol">◷</span>
-                </div>
-                <div class="metric-value">
-                    ${formatRM(summary.outstandingSen)}
-                </div>
+                <div class="metric-top">Outstanding <span class="metric-symbol">◷</span></div>
+                <div class="metric-value">${formatRM(summary.outstandingSen)}</div>
                 <div class="metric-note">Unpaid non-cancelled orders</div>
             </article>
 
             <article class="metric-card">
-                <div class="metric-top">
-                    Total Refunds
-                    <span class="metric-symbol">↩</span>
-                </div>
-                <div class="metric-value">
-                    ${formatRM(summary.refundedSen)}
-                </div>
+                <div class="metric-top">Total Refunds <span class="metric-symbol">↩</span></div>
+                <div class="metric-value">${formatRM(summary.refundedSen)}</div>
                 <div class="metric-note">Recorded refund transactions</div>
             </article>
 
             <article class="metric-card">
-                <div class="metric-top">
-                    Paid Orders
-                    <span class="metric-symbol">✓</span>
-                </div>
-                <div class="metric-value">
-                    ${Number(summary.paidCount || 0)}
-                </div>
-                <div class="metric-note">
-                    ${Number(summary.unpaidCount || 0)} unpaid orders
-                </div>
+                <div class="metric-top">Paid Orders <span class="metric-symbol">✓</span></div>
+                <div class="metric-value">${Number(summary.paidCount || 0)}</div>
+                <div class="metric-note">${Number(summary.unpaidCount || 0)} unpaid orders</div>
             </article>
         </section>
 
@@ -825,8 +831,7 @@ function renderPayments(data) {
             </div>
 
             <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px">
-                <select id="payment-status-filter"
-                    aria-label="Payment status"
+                <select id="payment-status-filter" aria-label="Payment status"
                     style="padding:9px;border:1px solid #e5eaf0;border-radius:8px;background:white">
                     <option value="all">All statuses</option>
                     <option value="paid">Paid</option>
@@ -834,8 +839,7 @@ function renderPayments(data) {
                     <option value="refunded">Refunded</option>
                 </select>
 
-                <select id="payment-method-filter"
-                    aria-label="Payment method"
+                <select id="payment-method-filter" aria-label="Payment method"
                     style="padding:9px;border:1px solid #e5eaf0;border-radius:8px;background:white">
                     <option value="all">All methods</option>
                     <option value="cash">Cash</option>
@@ -891,9 +895,8 @@ function renderPayments(data) {
         </article>
 
         <div class="finance-note">
-            Payments are recorded manually by the owner after verifying
-            the actual cash received or payment confirmation. This page
-            does not automatically connect to a bank or payment gateway.
+            Payments are recorded manually after verifying the actual receipt.
+            This page does not connect automatically to a bank or payment gateway.
         </div>
     `;
 
@@ -920,8 +923,6 @@ function renderPayments(data) {
         .forEach(button => {
             button.addEventListener("click", async function() {
                 const orderId = Number(this.dataset.orderId);
-                const action = this.dataset.paymentAction;
-
                 const order = currentPaymentOrders.find(
                     item => Number(item.id) === orderId
                 );
@@ -931,11 +932,9 @@ function renderPayments(data) {
                     return;
                 }
 
-                if (action === "pay") {
+                if (this.dataset.paymentAction === "pay") {
                     await handleRecordPayment(order);
-                }
-
-                if (action === "refund") {
+                } else {
                     await handleRecordRefund(order);
                 }
             });
@@ -944,7 +943,7 @@ function renderPayments(data) {
 
 
 // ==========================================
-// RECORD A PAYMENT
+// RECORD PAYMENT
 // ==========================================
 
 async function handleRecordPayment(order) {
@@ -957,12 +956,9 @@ async function handleRecordPayment(order) {
     ];
 
     const choice = prompt(
-        "Select the payment method:\n\n" +
-        "1. Cash\n" +
-        "2. DuitNow QR\n" +
-        "3. Card\n" +
-        "4. Online Banking\n" +
-        "5. Other\n\n" +
+        "Select payment method:\n\n" +
+        "1. Cash\n2. DuitNow QR\n3. Card\n" +
+        "4. Online Banking\n5. Other\n\n" +
         "Enter 1, 2, 3, 4 or 5:"
     );
 
@@ -971,30 +967,26 @@ async function handleRecordPayment(order) {
     const selected = methods.find(item => item[0] === choice.trim());
 
     if (!selected) {
-        alert("Invalid payment method selection.");
+        alert("Invalid payment method.");
         return;
     }
 
     const method = selected[1];
 
     if (!confirm(
-        `Confirm that you have received ${formatRM(order.total_amount_sen)} for Order #${order.id} using ${methodName(method)}?`
+        `Confirm that you received ${formatRM(order.total_amount_sen)} for Order #${order.id} using ${methodName(method)}?`
     )) {
         return;
     }
 
-    const reference = prompt(
-        "Enter a receipt or payment reference (optional):"
-    );
+    const reference = prompt("Receipt or payment reference (optional):");
 
     if (reference === null) return;
 
     try {
         const result = await apiRequest(API.payments, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 orderId: Number(order.id),
                 transactionType: "payment",
@@ -1005,7 +997,6 @@ async function handleRecordPayment(order) {
         });
 
         alert(result.message || "Payment recorded successfully.");
-
         loadPayments();
 
     } catch (error) {
@@ -1015,7 +1006,7 @@ async function handleRecordPayment(order) {
 
 
 // ==========================================
-// RECORD A REFUND
+// RECORD REFUND
 // ==========================================
 
 async function handleRecordRefund(order) {
@@ -1024,7 +1015,7 @@ async function handleRecordRefund(order) {
     const remaining = paid - refunded;
 
     if (remaining <= 0) {
-        alert("There is no refundable balance for this order.");
+        alert("No refundable balance remains.");
         return;
     }
 
@@ -1040,28 +1031,24 @@ async function handleRecordRefund(order) {
     const amountSen = parseRMToSen(enteredAmount);
 
     if (amountSen === null || amountSen > remaining) {
-        alert("Enter a valid refund amount within the remaining refundable balance.");
+        alert("Enter a valid amount within the refundable balance.");
         return;
     }
 
     if (!confirm(
-        `Confirm recording a refund of ${formatRM(amountSen)} for Order #${order.id}?`
+        `Confirm refund of ${formatRM(amountSen)} for Order #${order.id}?`
     )) {
         return;
     }
 
-    const reference = prompt(
-        "Enter a refund reference (optional):"
-    );
+    const reference = prompt("Refund reference (optional):");
 
     if (reference === null) return;
 
     try {
         const result = await apiRequest(API.payments, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 orderId: Number(order.id),
                 transactionType: "refund",
@@ -1072,7 +1059,6 @@ async function handleRecordRefund(order) {
         });
 
         alert(result.message || "Refund recorded successfully.");
-
         loadPayments();
 
     } catch (error) {
@@ -1082,43 +1068,538 @@ async function handleRecordRefund(order) {
 
 
 // ==========================================
-// FUTURE DASHBOARD MODULES
+// FINANCIAL MANAGEMENT
+// ==========================================
+
+async function loadFinance() {
+    pageContent.innerHTML = `
+        <div class="loading-state">
+            Loading financial information...
+        </div>
+    `;
+
+    try {
+        const query = new URLSearchParams({
+            period: financePeriod
+        });
+
+        const result = await apiRequest(
+            `${API.finance}?${query.toString()}`
+        );
+
+        if (!result.success) {
+            throw new Error("Unable to load financial information.");
+        }
+
+        renderFinance(result.data);
+
+    } catch (error) {
+        if (currentPage !== "finance") return;
+
+        pageContent.innerHTML = `
+            <div class="error-state">
+                ${escapeHTML(error.message)}
+            </div>
+        `;
+    }
+}
+
+
+// ==========================================
+// FINANCE PAGE DISPLAY
+// ==========================================
+
+function renderFinance(data) {
+    if (currentPage !== "finance") return;
+
+    const summary = data.summary || {};
+    const expenses = data.expenses || [];
+    const categories = data.categoryTotals || [];
+
+    const maxCategoryAmount = Math.max(
+        1,
+        ...categories.map(item => Number(item.total_sen || 0))
+    );
+
+    const categoryRows = categories.length
+        ? categories.map(item => {
+            const amount = Number(item.total_sen || 0);
+            const percentage = Math.min(
+                100,
+                (amount / maxCategoryAmount) * 100
+            );
+
+            return `
+                <div style="margin-bottom:18px">
+                    <div style="display:flex;justify-content:space-between;gap:10px;margin-bottom:7px;font-size:12px">
+                        <strong>${escapeHTML(categoryName(item.category))}</strong>
+                        <span>${formatRM(amount)}</span>
+                    </div>
+
+                    <div style="height:9px;background:#edf1f5;border-radius:20px;overflow:hidden">
+                        <div style="width:${percentage.toFixed(2)}%;height:100%;background:#47728f;border-radius:20px"></div>
+                    </div>
+
+                    <div class="metric-note" style="margin-top:5px">
+                        ${Number(item.transaction_count || 0)} expense records
+                    </div>
+                </div>
+            `;
+        }).join("")
+        : `<div class="empty-state">No expenses recorded for this period.</div>`;
+
+    const expenseRows = expenses.length
+        ? expenses.map(expense => `
+            <tr>
+                <td>#${Number(expense.id)}</td>
+                <td>${formatDate(expense.expense_date)}</td>
+                <td>${escapeHTML(categoryName(expense.category))}</td>
+                <td>${escapeHTML(expense.description)}</td>
+                <td>${escapeHTML(expense.supplier || "—")}</td>
+                <td>
+                    <strong>${formatRM(expense.amount_sen)}</strong>
+                </td>
+                <td>${escapeHTML(methodName(expense.payment_method))}</td>
+            </tr>
+        `).join("")
+        : `<tr><td colspan="7">No expenses recorded yet.</td></tr>`;
+
+    const periodLabels = {
+        today: "Today",
+        week: "This week",
+        month: "This month",
+        year: "This year",
+        all: "All time"
+    };
+
+    pageContent.innerHTML = `
+        <div class="page-intro">
+            <div>
+                <h2>Financial Management</h2>
+                <p>Monitor restaurant revenue, expenses and cash performance.</p>
+            </div>
+
+            <button class="button button-quiet" id="refresh-finance">
+                ↻ Refresh
+            </button>
+        </div>
+
+        <article class="panel" style="margin-bottom:16px">
+            <div class="panel-header">
+                <h3>Financial Period</h3>
+                <span>${escapeHTML(periodLabels[financePeriod] || "This month")}</span>
+            </div>
+
+            <select
+                id="finance-period"
+                aria-label="Select financial period"
+                style="width:100%;max-width:260px;padding:11px;border:1px solid #e5eaf0;border-radius:9px;background:white"
+            >
+                <option value="today">Today</option>
+                <option value="week">This week</option>
+                <option value="month">This month</option>
+                <option value="year">This year</option>
+                <option value="all">All time</option>
+            </select>
+
+            <p class="metric-note" style="margin-top:12px">
+                Period: ${escapeHTML(data.startDate || "—")} to ${escapeHTML(data.endDate || "—")}
+            </p>
+        </article>
+
+        <section class="metric-grid">
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    Gross Revenue
+                    <span class="metric-symbol">RM</span>
+                </div>
+                <div class="metric-value">
+                    ${formatRM(summary.grossRevenueSen)}
+                </div>
+                <div class="metric-note">
+                    Payments recorded during this period
+                </div>
+            </article>
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    Net Revenue
+                    <span class="metric-symbol">↗</span>
+                </div>
+                <div class="metric-value">
+                    ${formatRM(summary.netRevenueSen)}
+                </div>
+                <div class="metric-note">
+                    After recorded refunds
+                </div>
+            </article>
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    Total Expenses
+                    <span class="metric-symbol">−</span>
+                </div>
+                <div class="metric-value">
+                    ${formatRM(summary.expensesSen)}
+                </div>
+                <div class="metric-note">
+                    ${Number(summary.expenseCount || 0)} expense records
+                </div>
+            </article>
+
+            <article class="metric-card">
+                <div class="metric-top">
+                    Cash Surplus
+                    <span class="metric-symbol">RM</span>
+                </div>
+                <div class="metric-value">
+                    ${formatRM(summary.profitSen)}
+                </div>
+                <div class="metric-note">
+                    Net recorded collections minus expenses
+                </div>
+            </article>
+
+        </section>
+
+        <section class="content-grid">
+
+            <article class="panel">
+                <div class="panel-header">
+                    <h3>Expenses by Category</h3>
+                    <span>${categories.length} categories</span>
+                </div>
+
+                ${categoryRows}
+            </article>
+
+            <article class="panel">
+                <div class="panel-header">
+                    <h3>Financial Summary</h3>
+                </div>
+
+                <div class="status-summary">
+
+                    <div class="summary-row">
+                        <span>Gross revenue</span>
+                        <strong>${formatRM(summary.grossRevenueSen)}</strong>
+                    </div>
+
+                    <div class="summary-row">
+                        <span>Refunds</span>
+                        <strong>${formatRM(summary.refundedSen)}</strong>
+                    </div>
+
+                    <div class="summary-row">
+                        <span>Net revenue</span>
+                        <strong>${formatRM(summary.netRevenueSen)}</strong>
+                    </div>
+
+                    <div class="summary-row">
+                        <span>Expenses</span>
+                        <strong>${formatRM(summary.expensesSen)}</strong>
+                    </div>
+
+                    <div class="summary-row">
+                        <span>Cash surplus</span>
+                        <strong>${formatRM(summary.profitSen)}</strong>
+                    </div>
+
+                    <div class="summary-row">
+                        <span>Outstanding orders</span>
+                        <strong>${formatRM(summary.outstandingSen)}</strong>
+                    </div>
+
+                </div>
+            </article>
+
+        </section>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Record a Business Expense</h3>
+                <span>New expense</span>
+            </div>
+
+            <form id="expense-form" class="form-stack">
+
+                <label for="expense-amount">Amount (RM)</label>
+                <input
+                    id="expense-amount"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    max="99999999"
+                    placeholder="Example: 150.00"
+                    required
+                >
+
+                <label for="expense-category">Expense category</label>
+                <select id="expense-category" required
+                    style="width:100%;min-height:44px;padding:10px;border:1px solid #d9e1e9;border-radius:9px;background:white">
+                    <option value="">Select category</option>
+                    <option value="ingredients">Ingredients</option>
+                    <option value="rent">Rent</option>
+                    <option value="utilities">Utilities</option>
+                    <option value="salary">Salary</option>
+                    <option value="equipment">Equipment</option>
+                    <option value="maintenance">Maintenance</option>
+                    <option value="packaging">Packaging</option>
+                    <option value="delivery">Delivery</option>
+                    <option value="marketing">Marketing</option>
+                    <option value="other">Other</option>
+                </select>
+
+                <label for="expense-description">Description</label>
+                <input
+                    id="expense-description"
+                    type="text"
+                    maxlength="200"
+                    placeholder="Example: Fresh chicken and vegetables"
+                    required
+                >
+
+                <label for="expense-supplier">Supplier (optional)</label>
+                <input
+                    id="expense-supplier"
+                    type="text"
+                    maxlength="120"
+                    placeholder="Supplier name"
+                >
+
+                <label for="expense-date">Expense date</label>
+                <input
+                    id="expense-date"
+                    type="date"
+                    value="${todayMY()}"
+                    required
+                >
+
+                <label for="expense-method">Payment method</label>
+                <select id="expense-method"
+                    style="width:100%;min-height:44px;padding:10px;border:1px solid #d9e1e9;border-radius:9px;background:white">
+                    <option value="">Select payment method</option>
+                    <option value="cash">Cash</option>
+                    <option value="duitnow_qr">DuitNow QR</option>
+                    <option value="card">Card</option>
+                    <option value="online_banking">Online Banking</option>
+                    <option value="other">Other</option>
+                </select>
+
+                <label for="expense-reference">Receipt / Reference (optional)</label>
+                <input
+                    id="expense-reference"
+                    type="text"
+                    maxlength="100"
+                    placeholder="Receipt number or reference"
+                >
+
+                <label for="expense-notes">Additional notes (optional)</label>
+                <textarea
+                    id="expense-notes"
+                    rows="3"
+                    maxlength="500"
+                    placeholder="Additional information about this expense"
+                    style="width:100%;padding:11px;border:1px solid #d9e1e9;border-radius:9px;font:inherit;resize:vertical"
+                ></textarea>
+
+                <button
+                    class="button button-primary"
+                    id="expense-submit"
+                    type="submit"
+                >
+                    Save Expense
+                </button>
+
+                <p id="expense-message" class="form-message" role="alert"></p>
+
+            </form>
+        </article>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Expense History</h3>
+                <span>Latest ${expenses.length} records</span>
+            </div>
+
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>Date</th>
+                            <th>Category</th>
+                            <th>Description</th>
+                            <th>Supplier</th>
+                            <th>Amount</th>
+                            <th>Method</th>
+                        </tr>
+                    </thead>
+
+                    <tbody>${expenseRows}</tbody>
+                </table>
+            </div>
+        </article>
+
+        <div class="finance-note">
+            Accounting note: Cash surplus is calculated as recorded payments
+            minus refunds minus recorded expenses. Unpaid orders are shown
+            separately and are not counted as collected revenue. This is a
+            cash-basis management estimate, not a full statutory profit
+            statement. Taxes, stock valuation, depreciation and unrecorded
+            expenses are not included.
+        </div>
+    `;
+
+    // Period filter
+    const periodSelect = document.getElementById("finance-period");
+    periodSelect.value = financePeriod;
+
+    periodSelect.addEventListener("change", function() {
+        financePeriod = this.value;
+        loadFinance();
+    });
+
+    // Refresh
+    document.getElementById("refresh-finance")
+        .addEventListener("click", loadFinance);
+
+    // Expense form
+    document.getElementById("expense-form")
+        .addEventListener("submit", submitExpense);
+}
+
+
+// ==========================================
+// SAVE BUSINESS EXPENSE
+// ==========================================
+
+async function submitExpense(event) {
+    event.preventDefault();
+
+    const amountSen = parseRMToSen(
+        document.getElementById("expense-amount").value
+    );
+
+    const category = document.getElementById("expense-category").value;
+
+    const description = document.getElementById("expense-description")
+        .value.trim();
+
+    const supplier = document.getElementById("expense-supplier")
+        .value.trim();
+
+    const expenseDate = document.getElementById("expense-date").value;
+
+    const paymentMethod = document.getElementById("expense-method").value;
+
+    const reference = document.getElementById("expense-reference")
+        .value.trim();
+
+    const notes = document.getElementById("expense-notes")
+        .value.trim();
+
+    const message = document.getElementById("expense-message");
+    const button = document.getElementById("expense-submit");
+
+    if (amountSen === null) {
+        showMessage(message, "Enter a valid amount in RM.");
+        return;
+    }
+
+    if (!category || !description || !expenseDate) {
+        showMessage(message, "Complete all required fields.");
+        return;
+    }
+
+    const selectedDate = new Date(expenseDate + "T00:00:00Z");
+
+    if (
+        Number.isNaN(selectedDate.getTime()) ||
+        selectedDate.toISOString().slice(0, 10) !== expenseDate
+    ) {
+        showMessage(message, "Enter a valid expense date.");
+        return;
+    }
+
+    if (expenseDate > todayMY()) {
+        showMessage(message, "Expense date cannot be in the future.");
+        return;
+    }
+
+    if (!confirm(
+        `Save expense of ${formatRM(amountSen)} for ${categoryName(category)}?`
+    )) {
+        return;
+    }
+
+    button.disabled = true;
+    button.textContent = "Saving expense...";
+
+    showMessage(message, "");
+
+    try {
+        const result = await apiRequest(API.expenses, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                amountSen,
+                category,
+                description,
+                supplier,
+                expenseDate,
+                paymentMethod,
+                reference,
+                notes
+            })
+        });
+
+        if (!result.success) {
+            throw new Error("Unable to record expense.");
+        }
+
+        alert("Expense recorded successfully.");
+
+        await loadFinance();
+
+    } catch (error) {
+        showMessage(message, error.message);
+
+        button.disabled = false;
+        button.textContent = "Save Expense";
+    }
+}
+
+
+// ==========================================
+// OTHER DASHBOARD MODULES
 // ==========================================
 
 function renderComingSoon(page) {
     const descriptions = {
 
-        finance: {
-            title: "Financial Management",
-            icon: "RM",
-            text: "Manage revenue, business expenses and profit.",
-            list: [
-                "Daily, weekly and monthly revenue",
-                "Business expense recording",
-                "Ingredient and operating costs",
-                "Profit and loss statements"
-            ]
-        },
-
         analytics: {
             title: "Business Analytics",
             icon: "⌁",
-            text: "Understand sales performance and customer patterns.",
+            text: "Understand sales performance and customer ordering patterns.",
             list: [
                 "Best-selling menu items",
                 "Category performance",
                 "Average order value",
-                "Sales trends"
+                "Sales trends and comparisons"
             ]
         },
 
         inventory: {
             title: "Inventory Management",
             icon: "▣",
-            text: "Manage restaurant ingredients and suppliers.",
+            text: "Manage restaurant ingredients, stock and suppliers.",
             list: [
                 "Ingredient quantities",
-                "Stock-in and stock-out",
+                "Stock-in and stock-out records",
                 "Supplier details",
                 "Low-stock notifications"
             ]
@@ -1143,8 +1624,8 @@ function renderComingSoon(page) {
             list: [
                 "Generate professional quotations",
                 "Create customer invoices",
-                "Read and summarise PDFs",
-                "Prepare business reports"
+                "Read and summarise PDF documents",
+                "Prepare business letters and reports"
             ]
         },
 
@@ -1196,7 +1677,7 @@ function renderComingSoon(page) {
 
 
 // ==========================================
-// INITIALISE OWNER SESSION
+// CHECK OWNER SESSION
 // ==========================================
 
 async function initialiseApp() {
@@ -1210,9 +1691,9 @@ async function initialiseApp() {
 
         showDashboard(result.owner);
 
-    } catch {
+    } catch (error) {
         showLogin(
-            "Unable to connect to the owner portal. Please refresh."
+            "Unable to connect to the owner portal. Please refresh and try again."
         );
     }
 }
