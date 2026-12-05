@@ -12,8 +12,16 @@ const JSON_HEADERS = {
 
 const SESSION_COOKIE = "__Host-ub_session";
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60;
-const PBKDF2_ITERATIONS = 310000;
+
+// CLOUDFLARE WORKERS PBKDF2 LIMIT
+const PBKDF2_ITERATIONS = 100000;
+
 const encoder = new TextEncoder();
+
+
+// ==========================================
+// GENERAL HELPERS
+// ==========================================
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -24,14 +32,20 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
 
 function bytesToBase64(bytes) {
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
   return btoa(binary);
 }
 
 function base64ToBytes(value) {
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
   return bytes;
 }
 
@@ -45,6 +59,7 @@ function bytesToBase64Url(bytes) {
 function constantTimeEqual(a, b) {
   const left = encoder.encode(String(a));
   const right = encoder.encode(String(b));
+
   let difference = left.length ^ right.length;
   const length = Math.max(left.length, right.length);
 
@@ -67,6 +82,11 @@ async function sha256Hex(value) {
   ).join("");
 }
 
+
+// ==========================================
+// PASSWORD HASHING
+// ==========================================
+
 async function hashPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
 
@@ -88,6 +108,7 @@ async function hashPassword(password) {
   return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToBase64(salt)}$${bytesToBase64(new Uint8Array(bits))}`;
 }
 
+
 async function verifyPassword(password, storedHash) {
   try {
     const [
@@ -102,9 +123,10 @@ async function verifyPassword(password, storedHash) {
     if (
       algorithm !== "pbkdf2_sha256" ||
       !Number.isInteger(iterations) ||
-      iterations < 100000 ||
-      iterations > 1000000
-    ) return false;
+      iterations !== PBKDF2_ITERATIONS
+    ) {
+      return false;
+    }
 
     const salt = base64ToBytes(saltText);
     const expected = base64ToBytes(expectedText);
@@ -126,7 +148,9 @@ async function verifyPassword(password, storedHash) {
 
     const actual = new Uint8Array(bits);
 
-    if (actual.length !== expected.length) return false;
+    if (actual.length !== expected.length) {
+      return false;
+    }
 
     let difference = 0;
 
@@ -140,6 +164,11 @@ async function verifyPassword(password, storedHash) {
     return false;
   }
 }
+
+
+// ==========================================
+// SESSION MANAGEMENT
+// ==========================================
 
 function getCookie(request, name) {
   const cookieHeader = request.headers.get("Cookie") || "";
@@ -240,6 +269,11 @@ async function createOwnerSession(env, ownerId) {
   return token;
 }
 
+
+// ==========================================
+// LOGIN SECURITY
+// ==========================================
+
 async function getLoginAttemptKeys(request, email) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown-ip";
 
@@ -262,13 +296,15 @@ async function isLoginRateLimited(env, email, ipHash) {
 
 async function recordFailedLogin(env, email, ipHash) {
   await env.DB.batch([
-    env.DB.prepare(
-      "DELETE FROM owner_login_attempts WHERE attempted_at < datetime('now', '-1 day')"
-    ),
+    env.DB.prepare(`
+      DELETE FROM owner_login_attempts
+      WHERE attempted_at < datetime('now', '-1 day')
+    `),
 
-    env.DB.prepare(
-      "INSERT INTO owner_login_attempts (email, ip_hash) VALUES (?, ?)"
-    ).bind(email, ipHash)
+    env.DB.prepare(`
+      INSERT INTO owner_login_attempts (email, ip_hash)
+      VALUES (?, ?)
+    `).bind(email, ipHash)
   ]);
 }
 
@@ -288,7 +324,7 @@ async function setupOwner(request, env) {
   if (!env.OWNER_SETUP_KEY) {
     return jsonResponse({
       success: false,
-      message: "Owner setup is currently disabled. Add the OWNER_SETUP_KEY secret in Cloudflare first."
+      message: "Owner setup is disabled. Check the OWNER_SETUP_KEY secret in Cloudflare."
     }, 503);
   }
 
@@ -325,7 +361,7 @@ async function setupOwner(request, env) {
   if (!fullName || fullName.length > 80) {
     return jsonResponse({
       success: false,
-      message: "Enter a name between 1 and 80 characters."
+      message: "Enter a valid name."
     }, 400);
   }
 
@@ -342,13 +378,14 @@ async function setupOwner(request, env) {
   if (password.length < 12 || password.length > 128) {
     return jsonResponse({
       success: false,
-      message: "Use a password between 12 and 128 characters."
+      message: "Password must contain between 12 and 128 characters."
     }, 400);
   }
 
-  const existing = await env.DB.prepare(
-    "SELECT COUNT(*) AS total FROM owner_users"
-  ).first();
+  const existing = await env.DB.prepare(`
+    SELECT COUNT(*) AS total
+    FROM owner_users
+  `).first();
 
   if (Number(existing?.total || 0) > 0) {
     return jsonResponse({
@@ -361,7 +398,12 @@ async function setupOwner(request, env) {
 
   try {
     await env.DB.prepare(`
-      INSERT INTO owner_users (email, password_hash, full_name, is_active)
+      INSERT INTO owner_users (
+        email,
+        password_hash,
+        full_name,
+        is_active
+      )
       VALUES (?, ?, ?, 1)
     `).bind(email, passwordHash, fullName).run();
 
@@ -370,13 +412,13 @@ async function setupOwner(request, env) {
 
     return jsonResponse({
       success: false,
-      message: "Could not create the owner account. Check whether the email is already registered."
+      message: "Could not create the owner account. Check the database and email."
     }, 409);
   }
 
   return jsonResponse({
     success: true,
-    message: "Owner account created. Remove the OWNER_SETUP_KEY secret from Cloudflare, then sign in."
+    message: "Owner account created successfully. Remove OWNER_SETUP_KEY from Cloudflare before using the dashboard."
   }, 201);
 }
 
@@ -420,7 +462,7 @@ async function loginOwner(request, env) {
   if (await isLoginRateLimited(env, keys.email, keys.ipHash)) {
     return jsonResponse({
       success: false,
-      message: "Too many login attempts. Please wait 15 minutes before trying again."
+      message: "Too many login attempts. Wait 15 minutes before trying again."
     }, 429);
   }
 
@@ -446,9 +488,10 @@ async function loginOwner(request, env) {
 
   const token = await createOwnerSession(env, owner.id);
 
-  await env.DB.prepare(
-    "DELETE FROM owner_login_attempts WHERE email = ? AND ip_hash = ?"
-  ).bind(keys.email, keys.ipHash).run();
+  await env.DB.prepare(`
+    DELETE FROM owner_login_attempts
+    WHERE email = ? AND ip_hash = ?
+  `).bind(keys.email, keys.ipHash).run();
 
   return jsonResponse({
     success: true,
@@ -479,9 +522,10 @@ async function logoutOwner(request, env) {
   if (token) {
     const tokenHash = await sha256Hex(token);
 
-    await env.DB.prepare(
-      "DELETE FROM owner_sessions WHERE token_hash = ?"
-    ).bind(tokenHash).run();
+    await env.DB.prepare(`
+      DELETE FROM owner_sessions
+      WHERE token_hash = ?
+    `).bind(tokenHash).run();
   }
 
   return jsonResponse({
@@ -536,7 +580,11 @@ async function createOrder(request, env) {
     }, 400);
   }
 
-  if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 100) {
+  if (
+    !Array.isArray(body.items) ||
+    body.items.length === 0 ||
+    body.items.length > 100
+  ) {
     return jsonResponse({
       success: false,
       message: "Your order contains an invalid number of items."
@@ -583,7 +631,8 @@ async function createOrder(request, env) {
   const menuResult = await env.DB.prepare(`
     SELECT id, name, price_sen
     FROM menu_items
-    WHERE is_available = 1 AND id IN (${placeholders})
+    WHERE is_available = 1
+      AND id IN (${placeholders})
   `).bind(...uniqueIds).all();
 
   const menuMap = new Map(
@@ -635,9 +684,14 @@ async function createOrder(request, env) {
   const statements = [
     env.DB.prepare(`
       INSERT INTO orders (
-        customer_name, table_number, total_amount_sen,
-        payment_status, order_status, order_token
-      ) VALUES (?, ?, ?, 'unpaid', 'pending', ?)
+        customer_name,
+        table_number,
+        total_amount_sen,
+        payment_status,
+        order_status,
+        order_token
+      )
+      VALUES (?, ?, ?, 'unpaid', 'pending', ?)
     `).bind(
       customerName,
       tableNumber,
@@ -647,11 +701,17 @@ async function createOrder(request, env) {
 
     ...verifiedItems.map(item => env.DB.prepare(`
       INSERT INTO order_items (
-        order_id, menu_item_id, item_name, quantity,
-        unit_price_sen, subtotal_sen, remarks
+        order_id,
+        menu_item_id,
+        item_name,
+        quantity,
+        unit_price_sen,
+        subtotal_sen,
+        remarks
       )
       SELECT id, ?, ?, ?, ?, ?, ?
-      FROM orders WHERE order_token = ?
+      FROM orders
+      WHERE order_token = ?
     `).bind(
       item.id,
       item.name,
@@ -693,10 +753,37 @@ async function dashboardOverview(env) {
     env.DB.prepare(`
       SELECT
         COUNT(*) AS order_count,
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status <> 'cancelled' THEN total_amount_sen ELSE 0 END), 0) AS paid_sales_sen,
-        SUM(CASE WHEN order_status IN ('pending', 'preparing') THEN 1 ELSE 0 END) AS pending_orders,
-        SUM(CASE WHEN payment_status <> 'paid' AND order_status <> 'cancelled' THEN 1 ELSE 0 END) AS unpaid_orders
+        COALESCE(
+          SUM(
+            CASE
+              WHEN payment_status = 'paid'
+                AND order_status <> 'cancelled'
+              THEN total_amount_sen
+              ELSE 0
+            END
+          ),
+          0
+        ) AS paid_sales_sen,
+
+        SUM(
+          CASE
+            WHEN order_status IN ('pending', 'preparing')
+            THEN 1
+            ELSE 0
+          END
+        ) AS pending_orders,
+
+        SUM(
+          CASE
+            WHEN payment_status <> 'paid'
+              AND order_status <> 'cancelled'
+            THEN 1
+            ELSE 0
+          END
+        ) AS unpaid_orders
+
       FROM orders
+
       WHERE is_test = 0
         AND date(datetime(created_at, '+8 hours')) = date('now', '+8 hours')
         AND order_status <> 'cancelled'
@@ -705,8 +792,21 @@ async function dashboardOverview(env) {
     env.DB.prepare(`
       SELECT
         COUNT(*) AS order_count,
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status <> 'cancelled' THEN total_amount_sen ELSE 0 END), 0) AS paid_sales_sen
+
+        COALESCE(
+          SUM(
+            CASE
+              WHEN payment_status = 'paid'
+                AND order_status <> 'cancelled'
+              THEN total_amount_sen
+              ELSE 0
+            END
+          ),
+          0
+        ) AS paid_sales_sen
+
       FROM orders
+
       WHERE is_test = 0
         AND date(datetime(created_at, '+8 hours')) >= date('now', '+8 hours', 'start of month')
         AND date(datetime(created_at, '+8 hours')) <= date('now', '+8 hours')
@@ -716,23 +816,43 @@ async function dashboardOverview(env) {
     env.DB.prepare(`
       SELECT
         date(datetime(created_at, '+8 hours')) AS day,
-        COALESCE(SUM(CASE WHEN payment_status = 'paid' AND order_status <> 'cancelled' THEN total_amount_sen ELSE 0 END), 0) AS paid_sales_sen,
+
+        COALESCE(
+          SUM(
+            CASE
+              WHEN payment_status = 'paid'
+                AND order_status <> 'cancelled'
+              THEN total_amount_sen
+              ELSE 0
+            END
+          ),
+          0
+        ) AS paid_sales_sen,
+
         COUNT(*) AS order_count
+
       FROM orders
+
       WHERE is_test = 0
         AND date(datetime(created_at, '+8 hours')) >= date('now', '+8 hours', '-6 days')
         AND date(datetime(created_at, '+8 hours')) <= date('now', '+8 hours')
-        AND order_status <> 'cancelled'
+
       GROUP BY date(datetime(created_at, '+8 hours'))
       ORDER BY day ASC
     `).all(),
 
     env.DB.prepare(`
       SELECT
-        id, customer_name, table_number, total_amount_sen,
-        payment_status, order_status,
+        id,
+        customer_name,
+        table_number,
+        total_amount_sen,
+        payment_status,
+        order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
+
       FROM orders
+
       WHERE is_test = 0
       ORDER BY id DESC
       LIMIT 8
@@ -779,7 +899,10 @@ async function listOrders(env, url) {
   ]);
 
   const status = url.searchParams.get("status") || "all";
-  const rawLimit = Number(url.searchParams.get("limit") || 50);
+
+  const rawLimit = Number(
+    url.searchParams.get("limit") || 50
+  );
 
   const limit = Number.isInteger(rawLimit)
     ? Math.min(Math.max(rawLimit, 1), 100)
@@ -791,11 +914,19 @@ async function listOrders(env, url) {
 
     statement = env.DB.prepare(`
       SELECT
-        id, customer_name, table_number, total_amount_sen,
-        payment_status, order_status,
+        id,
+        customer_name,
+        table_number,
+        total_amount_sen,
+        payment_status,
+        order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
+
       FROM orders
-      WHERE is_test = 0 AND order_status = ?
+
+      WHERE is_test = 0
+        AND order_status = ?
+
       ORDER BY id DESC
       LIMIT ?
     `).bind(status, limit);
@@ -804,11 +935,18 @@ async function listOrders(env, url) {
 
     statement = env.DB.prepare(`
       SELECT
-        id, customer_name, table_number, total_amount_sen,
-        payment_status, order_status,
+        id,
+        customer_name,
+        table_number,
+        total_amount_sen,
+        payment_status,
+        order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
+
       FROM orders
+
       WHERE is_test = 0
+
       ORDER BY id DESC
       LIMIT ?
     `).bind(limit);
@@ -829,7 +967,11 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+
+    // --------------------------------------
     // DATABASE CONNECTION TEST
+    // --------------------------------------
+
     if (url.pathname === "/api/health") {
       if (request.method !== "GET") {
         return jsonResponse({
@@ -856,9 +998,15 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // FIRST OWNER ACCOUNT SETUP
-    // TEMPORARY DIAGNOSTIC VERSION
-    if (url.pathname === "/api/auth/setup" && request.method === "POST") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/auth/setup" &&
+      request.method === "POST"
+    ) {
       try {
         return await setupOwner(request, env);
 
@@ -867,15 +1015,20 @@ export default {
 
         return jsonResponse({
           success: false,
-          message: error instanceof Error
-            ? `Diagnostic error: ${error.name}: ${error.message}`
-            : "Unknown owner setup error."
+          message: "Owner setup could not be completed. Check Cloudflare Worker logs."
         }, 500);
       }
     }
 
+
+    // --------------------------------------
     // OWNER LOGIN
-    if (url.pathname === "/api/auth/login" && request.method === "POST") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/auth/login" &&
+      request.method === "POST"
+    ) {
       try {
         return await loginOwner(request, env);
 
@@ -889,8 +1042,15 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // OWNER LOGOUT
-    if (url.pathname === "/api/auth/logout" && request.method === "POST") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/auth/logout" &&
+      request.method === "POST"
+    ) {
       try {
         return await logoutOwner(request, env);
 
@@ -904,8 +1064,15 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // CHECK CURRENT OWNER SESSION
-    if (url.pathname === "/api/auth/me" && request.method === "GET") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/auth/me" &&
+      request.method === "GET"
+    ) {
       try {
         const owner = await getOwner(request, env);
 
@@ -934,8 +1101,15 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // DASHBOARD OVERVIEW
-    if (url.pathname === "/api/dashboard/overview" && request.method === "GET") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/dashboard/overview" &&
+      request.method === "GET"
+    ) {
       try {
         const owner = await getOwner(request, env);
 
@@ -961,8 +1135,15 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // OWNER ORDER HISTORY
-    if (url.pathname === "/api/admin/orders" && request.method === "GET") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/admin/orders" &&
+      request.method === "GET"
+    ) {
       try {
         const owner = await getOwner(request, env);
 
@@ -988,8 +1169,15 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // CUSTOMER ORDER API
-    if (url.pathname === "/api/orders" && request.method === "POST") {
+    // --------------------------------------
+
+    if (
+      url.pathname === "/api/orders" &&
+      request.method === "POST"
+    ) {
       try {
         return await createOrder(request, env);
 
@@ -1003,7 +1191,11 @@ export default {
       }
     }
 
+
+    // --------------------------------------
     // UNKNOWN API ROUTES
+    // --------------------------------------
+
     if (url.pathname.startsWith("/api/")) {
       return jsonResponse({
         success: false,
@@ -1011,7 +1203,11 @@ export default {
       }, 404);
     }
 
-    // SERVE CUSTOMER WEBSITE AND OWNER DASHBOARD
+
+    // --------------------------------------
+    // SERVE CUSTOMER WEBSITE AND DASHBOARD
+    // --------------------------------------
+
     return env.ASSETS.fetch(request);
   }
 };
