@@ -1,3 +1,4 @@
+
 // ==========================================
 // URBAN BITES - CLOUDFLARE WORKER
 // Customer ordering + secure owner dashboard
@@ -186,6 +187,11 @@ async function recordFailedLogin(env, email, ipHash) {
   ]);
 }
 
+
+// ==========================================
+// FIRST OWNER ACCOUNT SETUP
+// ==========================================
+
 async function setupOwner(request, env) {
   if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
   if (!env.OWNER_SETUP_KEY) return jsonResponse({ success: false, message: "Owner setup is currently disabled. Add the OWNER_SETUP_KEY secret in Cloudflare first." }, 503);
@@ -228,6 +234,11 @@ async function setupOwner(request, env) {
   }, 201);
 }
 
+
+// ==========================================
+// OWNER LOGIN
+// ==========================================
+
 async function loginOwner(request, env) {
   if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
   const parsed = await readJson(request);
@@ -269,6 +280,11 @@ async function loginOwner(request, env) {
   }, 200, { "Set-Cookie": sessionCookie(token) });
 }
 
+
+// ==========================================
+// OWNER LOGOUT
+// ==========================================
+
 async function logoutOwner(request, env) {
   if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
   const token = getCookie(request, SESSION_COOKIE);
@@ -278,6 +294,11 @@ async function logoutOwner(request, env) {
   }
   return jsonResponse({ success: true, message: "Signed out." }, 200, { "Set-Cookie": clearSessionCookie() });
 }
+
+
+// ==========================================
+// CUSTOMER ORDER CREATION
+// ==========================================
 
 async function createOrder(request, env) {
   if (!isSameOrigin(request)) return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
@@ -370,6 +391,11 @@ async function createOrder(request, env) {
   }, 201);
 }
 
+
+// ==========================================
+// DASHBOARD OVERVIEW DATA
+// ==========================================
+
 async function dashboardOverview(env) {
   const [today, month, week, recent] = await Promise.all([
     env.DB.prepare(`
@@ -439,6 +465,11 @@ async function dashboardOverview(env) {
   };
 }
 
+
+// ==========================================
+// OWNER ORDER HISTORY
+// ==========================================
+
 async function listOrders(env, url) {
   const allowedStatuses = new Set(["pending", "preparing", "completed", "cancelled"]);
   const status = url.searchParams.get("status") || "all";
@@ -467,10 +498,16 @@ async function listOrders(env, url) {
   return result.results || [];
 }
 
+
+// ==========================================
+// MAIN WORKER
+// ==========================================
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // DATABASE CONNECTION TEST
     if (url.pathname === "/api/health") {
       if (request.method !== "GET") return jsonResponse({ success: false, message: "Method not allowed." }, 405);
       try {
@@ -482,6 +519,7 @@ export default {
       }
     }
 
+    // FIRST OWNER ACCOUNT SETUP
     if (url.pathname === "/api/auth/setup" && request.method === "POST") {
       try { return await setupOwner(request, env); }
       catch (error) {
@@ -490,6 +528,7 @@ export default {
       }
     }
 
+    // OWNER LOGIN
     if (url.pathname === "/api/auth/login" && request.method === "POST") {
       try { return await loginOwner(request, env); }
       catch (error) {
@@ -498,6 +537,7 @@ export default {
       }
     }
 
+    // OWNER LOGOUT
     if (url.pathname === "/api/auth/logout" && request.method === "POST") {
       try { return await logoutOwner(request, env); }
       catch (error) {
@@ -506,6 +546,7 @@ export default {
       }
     }
 
+    // CHECK CURRENT OWNER SESSION
     if (url.pathname === "/api/auth/me" && request.method === "GET") {
       try {
         const owner = await getOwner(request, env);
@@ -517,6 +558,7 @@ export default {
       }
     }
 
+    // DASHBOARD OVERVIEW
     if (url.pathname === "/api/dashboard/overview" && request.method === "GET") {
       try {
         const owner = await getOwner(request, env);
@@ -528,6 +570,7 @@ export default {
       }
     }
 
+    // OWNER ORDER HISTORY
     if (url.pathname === "/api/admin/orders" && request.method === "GET") {
       try {
         const owner = await getOwner(request, env);
@@ -539,6 +582,7 @@ export default {
       }
     }
 
+    // CUSTOMER ORDER API
     if (url.pathname === "/api/orders" && request.method === "POST") {
       try { return await createOrder(request, env); }
       catch (error) {
@@ -547,10 +591,12 @@ export default {
       }
     }
 
+    // UNKNOWN API ROUTES
     if (url.pathname.startsWith("/api/")) {
       return jsonResponse({ success: false, message: "API endpoint not found." }, 404);
     }
 
+    // SERVE CUSTOMER WEBSITE AND OWNER DASHBOARD
     return env.ASSETS.fetch(request);
   }
 };
