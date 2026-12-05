@@ -1,0 +1,134 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Owner Portal | Urban Bites</title>
+  <link rel="stylesheet" href="admin.css">
+  <script src="admin.js" defer></script>
+</head>
+<body>
+
+  <main id="login-view" class="auth-screen" hidden>
+    <section class="auth-card">
+      <div class="brand-mark">UB</div>
+      <p class="eyebrow">RESTAURANT MANAGEMENT SYSTEM</p>
+      <h1>Owner Portal</h1>
+      <p class="muted">Sign in to manage your Urban Bites restaurant.</p>
+
+      <form id="login-form" class="form-stack">
+        <label for="login-email">Email address</label>
+        <input id="login-email" name="email" type="email"
+          autocomplete="username" maxlength="254"
+          placeholder="owner@example.com" required>
+
+        <label for="login-password">Password</label>
+        <input id="login-password" name="password" type="password"
+          autocomplete="current-password" maxlength="128"
+          placeholder="Enter your password" required>
+
+        <button class="button button-primary" type="submit" id="login-button">
+          Sign in
+        </button>
+
+        <p id="login-message" class="form-message" role="alert"></p>
+      </form>
+
+      <a class="subtle-link" href="../index.html">← Back to customer website</a>
+    </section>
+  </main>
+
+  <div id="app-view" class="app-shell" hidden>
+    <aside class="sidebar" id="sidebar">
+
+      <a class="brand-lockup" href="admin.html">
+        <span class="brand-mark small">UB</span>
+        <span>
+          <strong>URBAN BITES</strong>
+          <small>Restaurant Management</small>
+        </span>
+      </a>
+
+      <div class="nav-label">MAIN MENU</div>
+
+      <nav class="side-nav" aria-label="Owner navigation">
+        <button class="nav-item active" data-page="dashboard">
+          <span class="nav-icon">▦</span><span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-page="orders">
+          <span class="nav-icon">▤</span><span>Orders</span>
+        </button>
+        <button class="nav-item" data-page="finance">
+          <span class="nav-icon">RM</span><span>Finance</span>
+        </button>
+        <button class="nav-item" data-page="payments">
+          <span class="nav-icon">◉</span><span>Payments</span>
+        </button>
+        <button class="nav-item" data-page="analytics">
+          <span class="nav-icon">⌁</span><span>Analytics</span>
+        </button>
+        <button class="nav-item" data-page="inventory">
+          <span class="nav-icon">▣</span><span>Inventory</span>
+        </button>
+        <button class="nav-item" data-page="reports">
+          <span class="nav-icon">▧</span><span>Reports</span>
+        </button>
+      </nav>
+
+      <div class="nav-label nav-label-spaced">INTELLIGENCE</div>
+
+      <nav class="side-nav">
+        <button class="nav-item ai-nav-item" data-page="ai">
+          <span class="nav-icon">✦</span>
+          <span>AI Assistant</span>
+          <span class="soon-tag">NEXT</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="nav-label">SYSTEM</div>
+        <button class="nav-item" data-page="settings">
+          <span class="nav-icon">⚙</span><span>Settings</span>
+        </button>
+        <a class="customer-link" href="../index.html">
+          View customer website ↗
+        </a>
+      </div>
+    </aside>
+
+    <section class="main-area">
+      <header class="topbar">
+        <button class="mobile-menu" id="mobile-menu" aria-label="Toggle navigation">
+          ☰
+        </button>
+
+        <div class="topbar-title">
+          <span class="eyebrow">URBAN BITES / OWNER PORTAL</span>
+          <h1 id="page-title">Dashboard</h1>
+        </div>
+
+        <div class="owner-menu">
+          <div class="owner-avatar" id="owner-avatar">O</div>
+          <div class="owner-details">
+            <strong id="owner-name">Owner</strong>
+            <small id="owner-email"></small>
+          </div>
+          <button class="button button-quiet" id="logout-button">Sign out</button>
+        </div>
+      </header>
+
+      <main id="page-content" class="page-content">
+        <div class="loading-state">Loading your business overview…</div>
+      </main>
+
+      <footer class="app-footer">
+        Urban Bites Management System
+        <span>Secure owner area</span>
+      </footer>
+    </section>
+  </div>
+
+</body>
+</html>
