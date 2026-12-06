@@ -1,4 +1,3 @@
-
 // ==========================================
 // URBAN BITES - CLOUDFLARE WORKER
 // CUSTOMER ORDERING + OWNER DASHBOARD
@@ -428,7 +427,7 @@ async function setupOwner(request, env) {
   const passwordHash = await hashPassword(password);
 
   try {
-    await env.DB.prepare(`
+        await env.DB.prepare(`
       INSERT INTO owner_users (email, password_hash, full_name, is_active)
       VALUES (?, ?, ?, 1)
     `).bind(email, passwordHash, fullName).run();
@@ -846,8 +845,6 @@ async function dashboardOverview(env) {
     financeNote: "Revenue includes paid, non-cancelled orders only. Expenses and profit are not enabled until finance records are added."
   };
 }
-
-
 // ==========================================
 // OWNER ORDER HISTORY
 // ==========================================
@@ -1267,8 +1264,6 @@ async function recordPayment(request, env, owner) {
     message: "Refund recorded successfully."
   }, 201);
 }
-
-
 // ==========================================
 // FINANCIAL MANAGEMENT - READ
 // ==========================================
@@ -1514,6 +1509,192 @@ async function createExpense(request, env, owner) {
 
 
 // ==========================================
+// BUSINESS ANALYTICS
+// ==========================================
+
+function getPreviousAnalyticsRange(startDate, endDate) {
+  const start = new Date(startDate + "T00:00:00.000Z");
+  const end = new Date(endDate + "T00:00:00.000Z");
+  const dayCount = Math.round((end.getTime() - start.getTime()) / 86400000) + 1;
+
+  const previousEnd = new Date(start.getTime() - 86400000);
+  const previousStart = new Date(previousEnd.getTime() - (dayCount - 1) * 86400000);
+
+  return {
+    startDate: previousStart.toISOString().slice(0, 10),
+    endDate: previousEnd.toISOString().slice(0, 10)
+  };
+}
+
+async function getAnalytics(env, url) {
+  const period = url.searchParams.get("period") || "month";
+  const { startDate, endDate } = getFinanceDateRange(period);
+  const previousRange = period === "all"
+    ? null
+    : getPreviousAnalyticsRange(startDate, endDate);
+
+  const currentSummaryQuery = env.DB.prepare(`
+    SELECT
+      COUNT(*) AS paid_order_count,
+      COALESCE(SUM(total_amount_sen), 0) AS paid_sales_sen,
+      COALESCE(AVG(total_amount_sen), 0) AS average_order_value_sen
+    FROM orders
+    WHERE is_test = 0
+      AND payment_status = 'paid'
+      AND order_status <> 'cancelled'
+      AND date(datetime(created_at, '+8 hours')) BETWEEN ? AND ?
+  `).bind(startDate, endDate);
+
+  const bestSellersQuery = env.DB.prepare(`
+    SELECT
+      COALESCE(NULLIF(TRIM(m.name), ''), oi.item_name) AS item_name,
+      COALESCE(NULLIF(TRIM(m.category), ''), 'Uncategorised') AS category,
+      SUM(oi.quantity) AS quantity_sold,
+      COALESCE(SUM(oi.subtotal_sen), 0) AS revenue_sen
+    FROM order_items oi
+    INNER JOIN orders o ON o.id = oi.order_id
+    LEFT JOIN menu_items m ON m.id = oi.menu_item_id
+    WHERE o.is_test = 0
+      AND o.payment_status = 'paid'
+      AND o.order_status <> 'cancelled'
+      AND date(datetime(o.created_at, '+8 hours')) BETWEEN ? AND ?
+    GROUP BY COALESCE(NULLIF(TRIM(m.name), ''), oi.item_name),
+             COALESCE(NULLIF(TRIM(m.category), ''), 'Uncategorised')
+    ORDER BY quantity_sold DESC, revenue_sen DESC
+    LIMIT 10
+  `).bind(startDate, endDate);
+
+  const categoryQuery = env.DB.prepare(`
+    SELECT
+      COALESCE(NULLIF(TRIM(m.category), ''), 'Uncategorised') AS category,
+      SUM(oi.quantity) AS quantity_sold,
+      COALESCE(SUM(oi.subtotal_sen), 0) AS revenue_sen
+    FROM order_items oi
+    INNER JOIN orders o ON o.id = oi.order_id
+    LEFT JOIN menu_items m ON m.id = oi.menu_item_id
+    WHERE o.is_test = 0
+      AND o.payment_status = 'paid'
+      AND o.order_status <> 'cancelled'
+      AND date(datetime(o.created_at, '+8 hours')) BETWEEN ? AND ?
+    GROUP BY COALESCE(NULLIF(TRIM(m.category), ''), 'Uncategorised')
+    ORDER BY revenue_sen DESC
+  `).bind(startDate, endDate);
+
+  const trendGroup = period === "year" || period === "all"
+    ? "strftime('%Y-%m', date(datetime(created_at, '+8 hours')))"
+    : "date(datetime(created_at, '+8 hours'))";
+
+  const trendQuery = env.DB.prepare(`
+    SELECT
+      ${trendGroup} AS date,
+      COUNT(*) AS order_count,
+      COALESCE(SUM(total_amount_sen), 0) AS sales_sen
+    FROM orders
+    WHERE is_test = 0
+      AND payment_status = 'paid'
+      AND order_status <> 'cancelled'
+      AND date(datetime(created_at, '+8 hours')) BETWEEN ? AND ?
+    GROUP BY date
+    ORDER BY date ASC
+  `).bind(startDate, endDate);
+
+  const tasks = [
+    currentSummaryQuery.first(),
+    bestSellersQuery.all(),
+    categoryQuery.all(),
+    trendQuery.all()
+  ];
+
+  if (previousRange) {
+    tasks.push(env.DB.prepare(`
+      SELECT
+        COUNT(*) AS paid_order_count,
+        COALESCE(SUM(total_amount_sen), 0) AS paid_sales_sen,
+        COALESCE(AVG(total_amount_sen), 0) AS average_order_value_sen
+      FROM orders
+      WHERE is_test = 0
+        AND payment_status = 'paid'
+        AND order_status <> 'cancelled'
+        AND date(datetime(created_at, '+8 hours')) BETWEEN ? AND ?
+    `).bind(previousRange.startDate, previousRange.endDate).first());
+  }
+
+  const results = await Promise.all(tasks);
+  const summaryRow = results[0] || {};
+  const bestSellers = results[1]?.results || [];
+  const categories = results[2]?.results || [];
+  const salesTrend = results[3]?.results || [];
+  const previousRow = previousRange ? (results[4] || {}) : null;
+
+  const paidOrderCount = Number(summaryRow.paid_order_count || 0);
+  const paidSalesSen = Number(summaryRow.paid_sales_sen || 0);
+  const averageOrderValueSen = Number(summaryRow.average_order_value_sen || 0);
+
+  const previousSalesSen = previousRow
+    ? Number(previousRow.paid_sales_sen || 0)
+    : null;
+  const previousOrderCount = previousRow
+    ? Number(previousRow.paid_order_count || 0)
+    : null;
+  const previousAverageOrderValueSen = previousRow
+    ? Number(previousRow.average_order_value_sen || 0)
+    : null;
+
+  function percentageChange(current, previous) {
+    if (previous === null || previous === 0) return null;
+    return Number((((current - previous) / previous) * 100).toFixed(2));
+  }
+
+  return {
+    period,
+    startDate,
+    endDate,
+    summary: {
+      paidOrderCount,
+      paidSalesSen,
+      averageOrderValueSen: Math.round(averageOrderValueSen),
+      previousPaidOrderCount: previousOrderCount,
+      previousPaidSalesSen: previousSalesSen,
+      previousAverageOrderValueSen: previousAverageOrderValueSen === null
+        ? null : Math.round(previousAverageOrderValueSen),
+      salesChangeSen: previousSalesSen === null
+        ? null : paidSalesSen - previousSalesSen,
+      salesChangePercent: percentageChange(paidSalesSen, previousSalesSen),
+      orderCountChange: previousOrderCount === null
+        ? null : paidOrderCount - previousOrderCount,
+      orderCountChangePercent: percentageChange(paidOrderCount, previousOrderCount),
+      averageOrderValueChangeSen: previousAverageOrderValueSen === null
+        ? null : Math.round(averageOrderValueSen - previousAverageOrderValueSen),
+      averageOrderValueChangePercent: percentageChange(
+        averageOrderValueSen, previousAverageOrderValueSen
+      )
+    },
+    bestSellers: bestSellers.map(row => ({
+      itemName: row.item_name,
+      category: row.category,
+      quantitySold: Number(row.quantity_sold || 0),
+      revenueSen: Number(row.revenue_sen || 0)
+    })),
+    categoryPerformance: categories.map(row => ({
+      category: row.category,
+      quantitySold: Number(row.quantity_sold || 0),
+      revenueSen: Number(row.revenue_sen || 0)
+    })),
+    salesTrend: salesTrend.map(row => ({
+      date: row.date,
+      orderCount: Number(row.order_count || 0),
+      salesSen: Number(row.sales_sen || 0)
+    })),
+    comparison: previousRange ? {
+      startDate: previousRange.startDate,
+      endDate: previousRange.endDate
+          } : null,
+    note: "Analytics include real, paid, non-cancelled orders only. Test orders and unpaid orders are excluded. Amounts are in sen."
+  };
+}
+
+
+// ==========================================
 // MAIN WORKER
 // ==========================================
 
@@ -1720,6 +1901,35 @@ export default {
         return jsonResponse({
           success: false,
           message: "Payment transaction could not be completed."
+        }, 500);
+      }
+    }
+
+    // BUSINESS ANALYTICS
+    if (
+      url.pathname === "/api/admin/analytics" &&
+      request.method === "GET"
+    ) {
+      try {
+        const owner = await getOwner(request, env);
+
+        if (!owner) {
+          return jsonResponse({
+            success: false,
+            message: "Please sign in."
+          }, 401);
+        }
+
+        return jsonResponse({
+          success: true,
+          data: await getAnalytics(env, url)
+        });
+      } catch (error) {
+        console.error("Business analytics failed:", error);
+
+        return jsonResponse({
+          success: false,
+          message: "Could not load business analytics."
         }, 500);
       }
     }
