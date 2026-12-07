@@ -1,7 +1,8 @@
+
 // ==========================================
 // URBAN BITES - CLOUDFLARE WORKER
 // CUSTOMER ORDERING + OWNER DASHBOARD
-// PAYMENTS + FINANCIAL MANAGEMENT
+// PAYMENTS + FINANCIAL + INVENTORY MANAGEMENT
 // ==========================================
 
 const JSON_HEADERS = {
@@ -427,7 +428,7 @@ async function setupOwner(request, env) {
   const passwordHash = await hashPassword(password);
 
   try {
-        await env.DB.prepare(`
+    await env.DB.prepare(`
       INSERT INTO owner_users (email, password_hash, full_name, is_active)
       VALUES (?, ?, ?, 1)
     `).bind(email, passwordHash, fullName).run();
@@ -845,6 +846,8 @@ async function dashboardOverview(env) {
     financeNote: "Revenue includes paid, non-cancelled orders only. Expenses and profit are not enabled until finance records are added."
   };
 }
+
+
 // ==========================================
 // OWNER ORDER HISTORY
 // ==========================================
@@ -1264,6 +1267,8 @@ async function recordPayment(request, env, owner) {
     message: "Refund recorded successfully."
   }, 201);
 }
+
+
 // ==========================================
 // FINANCIAL MANAGEMENT - READ
 // ==========================================
@@ -1688,9 +1693,261 @@ async function getAnalytics(env, url) {
     comparison: previousRange ? {
       startDate: previousRange.startDate,
       endDate: previousRange.endDate
-          } : null,
+    } : null,
     note: "Analytics include real, paid, non-cancelled orders only. Test orders and unpaid orders are excluded. Amounts are in sen."
   };
+}
+
+
+// ==========================================
+// INVENTORY MANAGEMENT
+// ==========================================
+
+async function getInventory(env) {
+  const [summary, items, suppliers, movements] = await Promise.all([
+    env.DB.prepare(`
+      SELECT
+        COUNT(*) AS item_count,
+        SUM(CASE WHEN quantity <= 0 THEN 1 ELSE 0 END) AS out_of_stock_count,
+        SUM(CASE WHEN quantity > 0 AND quantity <= reorder_level THEN 1 ELSE 0 END) AS low_stock_count,
+        COALESCE(SUM(quantity * cost_per_unit_sen), 0) AS stock_value_sen
+      FROM inventory_items
+      WHERE is_active = 1
+    `).first(),
+
+    env.DB.prepare(`
+      SELECT
+        i.id, i.name, i.category, i.unit, i.quantity, i.reorder_level,
+        i.cost_per_unit_sen, i.supplier_id, i.created_at, i.updated_at,
+        s.name AS supplier_name
+      FROM inventory_items i
+      LEFT JOIN inventory_suppliers s ON s.id = i.supplier_id
+      WHERE i.is_active = 1
+      ORDER BY i.name COLLATE NOCASE ASC
+      LIMIT 500
+    `).all(),
+
+    env.DB.prepare(`
+      SELECT id, name, contact_person, phone, email, address, notes, created_at
+      FROM inventory_suppliers
+      WHERE is_active = 1
+      ORDER BY name COLLATE NOCASE ASC
+      LIMIT 200
+    `).all(),
+
+    env.DB.prepare(`
+      SELECT
+        m.id, m.item_id, i.name AS item_name, i.unit,
+        m.movement_type, m.quantity, m.cost_per_unit_sen,
+        m.reference, m.notes, m.created_at,
+        u.full_name AS recorded_by_name
+      FROM inventory_movements m
+      INNER JOIN inventory_items i ON i.id = m.item_id
+      LEFT JOIN owner_users u ON u.id = m.recorded_by
+      ORDER BY m.id DESC
+      LIMIT 50
+    `).all()
+  ]);
+
+  return {
+    summary: {
+      itemCount: Number(summary?.item_count || 0),
+      lowStockCount: Number(summary?.low_stock_count || 0),
+      outOfStockCount: Number(summary?.out_of_stock_count || 0),
+      stockValueSen: Math.round(Number(summary?.stock_value_sen || 0))
+    },
+    items: (items.results || []).map(item => ({
+      ...item,
+      quantity: Number(item.quantity || 0),
+      reorder_level: Number(item.reorder_level || 0),
+      cost_per_unit_sen: Number(item.cost_per_unit_sen || 0)
+    })),
+    suppliers: suppliers.results || [],
+    movements: (movements.results || []).map(movement => ({
+      ...movement,
+      quantity: Number(movement.quantity || 0),
+      cost_per_unit_sen: movement.cost_per_unit_sen === null
+        ? null : Number(movement.cost_per_unit_sen)
+    }))
+  };
+}
+
+async function createInventorySupplier(request, env) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+
+  const parsed = await readJson(request);
+  if (parsed.error) {
+    return jsonResponse({ success: false, message: parsed.error }, 400);
+  }
+
+  const body = parsed.value;
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const contactPerson = typeof body.contactPerson === "string" ? body.contactPerson.trim() : "";
+  const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const address = typeof body.address === "string" ? body.address.trim() : "";
+  const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+
+  if (!name || name.length > 120) {
+    return jsonResponse({ success: false, message: "Enter a supplier name of up to 120 characters." }, 400);
+  }
+  if (contactPerson.length > 120 || phone.length > 40 || email.length > 254 || address.length > 300 || notes.length > 500) {
+    return jsonResponse({ success: false, message: "One or more supplier fields are too long." }, 400);
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return jsonResponse({ success: false, message: "Enter a valid supplier email address." }, 400);
+  }
+
+  const result = await env.DB.prepare(`
+    INSERT INTO inventory_suppliers (name, contact_person, phone, email, address, notes)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).bind(
+    name, contactPerson || null, phone || null, email || null,
+    address || null, notes || null
+  ).run();
+
+  return jsonResponse({
+    success: true,
+    message: "Supplier added successfully.",
+    supplierId: Number(result.meta?.last_row_id || 0)
+  }, 201);
+}
+
+async function createInventoryItem(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+
+  const parsed = await readJson(request);
+  if (parsed.error) {
+    return jsonResponse({ success: false, message: parsed.error }, 400);
+  }
+
+  const body = parsed.value;
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const category = typeof body.category === "string" ? body.category.trim() : "Other";
+  const unit = typeof body.unit === "string" ? body.unit.trim() : "";
+  const quantity = Number(body.initialQuantity ?? 0);
+  const reorderLevel = Number(body.reorderLevel ?? 0);
+  const costPerUnitSen = Number(body.costPerUnitSen ?? 0);
+  const supplierId = body.supplierId === null || body.supplierId === undefined || body.supplierId === ""
+    ? null : Number(body.supplierId);
+
+  if (!name || name.length > 120 || !category || category.length > 60 || !unit || unit.length > 30) {
+    return jsonResponse({ success: false, message: "Enter a valid item name, category and unit." }, 400);
+  }
+  if (!Number.isFinite(quantity) || quantity < 0 || quantity > 100000000 ||
+      !Number.isFinite(reorderLevel) || reorderLevel < 0 || reorderLevel > 100000000) {
+    return jsonResponse({ success: false, message: "Enter valid stock and low-stock quantities." }, 400);
+  }
+  if (!Number.isSafeInteger(costPerUnitSen) || costPerUnitSen < 0 || costPerUnitSen > 100000000000) {
+    return jsonResponse({ success: false, message: "Enter a valid cost per unit." }, 400);
+  }
+  if (supplierId !== null && (!Number.isSafeInteger(supplierId) || supplierId < 1)) {
+    return jsonResponse({ success: false, message: "Select a valid supplier." }, 400);
+  }
+
+  if (supplierId !== null) {
+    const supplier = await env.DB.prepare(`
+      SELECT id FROM inventory_suppliers WHERE id = ? AND is_active = 1
+    `).bind(supplierId).first();
+    if (!supplier) {
+      return jsonResponse({ success: false, message: "The selected supplier was not found." }, 400);
+    }
+  }
+
+  const result = await env.DB.prepare(`
+    INSERT INTO inventory_items (
+      name, category, unit, quantity, reorder_level,
+      cost_per_unit_sen, supplier_id
+    ) VALUES (?, ?, ?, 0, ?, ?, ?)
+  `).bind(name, category, unit, reorderLevel, costPerUnitSen, supplierId).run();
+
+  const itemId = Number(result.meta?.last_row_id || 0);
+  if (!Number.isSafeInteger(itemId) || itemId < 1) {
+    throw new Error("Could not retrieve the new inventory item ID.");
+  }
+
+  if (quantity > 0) {
+    await env.DB.prepare(`
+      INSERT INTO inventory_movements (
+        item_id, movement_type, quantity, cost_per_unit_sen,
+        reference, notes, recorded_by
+      ) VALUES (?, 'stock_in', ?, ?, 'Initial stock', 'Opening stock when item was created', ?)
+    `).bind(itemId, quantity, costPerUnitSen, owner.id).run();
+  }
+
+  return jsonResponse({
+    success: true,
+    message: "Inventory item added successfully.",
+    itemId
+  }, 201);
+}
+
+async function recordInventoryMovement(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+
+  const parsed = await readJson(request);
+  if (parsed.error) {
+    return jsonResponse({ success: false, message: parsed.error }, 400);
+  }
+
+  const body = parsed.value;
+  const itemId = Number(body.itemId);
+  const movementType = typeof body.movementType === "string" ? body.movementType : "";
+  const quantity = Number(body.quantity);
+  const costPerUnitSen = body.costPerUnitSen === null || body.costPerUnitSen === undefined || body.costPerUnitSen === ""
+    ? null : Number(body.costPerUnitSen);
+  const reference = typeof body.reference === "string" ? body.reference.trim() : "";
+  const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+
+  if (!Number.isSafeInteger(itemId) || itemId < 1) {
+    return jsonResponse({ success: false, message: "Select a valid inventory item." }, 400);
+  }
+  if (!["stock_in", "stock_out", "adjustment"].includes(movementType)) {
+    return jsonResponse({ success: false, message: "Select a valid stock movement type." }, 400);
+  }
+  if (!Number.isFinite(quantity) || quantity < 0 || quantity > 100000000 ||
+      (movementType !== "adjustment" && quantity <= 0)) {
+    return jsonResponse({ success: false, message: "Enter a valid stock quantity." }, 400);
+  }
+  if (costPerUnitSen !== null && (!Number.isSafeInteger(costPerUnitSen) || costPerUnitSen < 0 || costPerUnitSen > 100000000000)) {
+    return jsonResponse({ success: false, message: "Enter a valid unit cost." }, 400);
+  }
+  if (reference.length > 100 || notes.length > 500) {
+    return jsonResponse({ success: false, message: "Reference or notes exceed the allowed length." }, 400);
+  }
+
+  try {
+    const result = await env.DB.prepare(`
+      INSERT INTO inventory_movements (
+        item_id, movement_type, quantity, cost_per_unit_sen,
+        reference, notes, recorded_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      itemId, movementType, quantity, costPerUnitSen,
+      reference || null, notes || null, owner.id
+    ).run();
+
+    return jsonResponse({
+      success: true,
+      message: "Stock movement recorded successfully.",
+      movementId: Number(result.meta?.last_row_id || 0)
+    }, 201);
+  } catch (error) {
+    const message = String(error?.message || "");
+    if (message.includes("Not enough stock")) {
+      return jsonResponse({ success: false, message: "There is not enough stock for this stock-out." }, 400);
+    }
+    if (message.includes("Inventory item not found")) {
+      return jsonResponse({ success: false, message: "This inventory item is unavailable." }, 404);
+    }
+    throw error;
+  }
 }
 
 
@@ -1986,6 +2243,66 @@ export default {
           success: false,
           message: "Expense could not be recorded."
         }, 500);
+      }
+    }
+
+    // INVENTORY OVERVIEW
+    if (url.pathname === "/api/admin/inventory" && request.method === "GET") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) {
+          return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        }
+        return jsonResponse({ success: true, data: await getInventory(env) });
+      } catch (error) {
+        console.error("Inventory overview failed:", error);
+        return jsonResponse({ success: false, message: "Could not load inventory records." }, 500);
+      }
+    }
+
+    // ADD INVENTORY ITEM
+    if (url.pathname === "/api/admin/inventory/items" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) {
+          return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        }
+        return await createInventoryItem(request, env, owner);
+      } catch (error) {
+        console.error("Inventory item creation failed:", error);
+        const message = String(error?.message || "");
+        if (message.includes("UNIQUE constraint failed")) {
+          return jsonResponse({ success: false, message: "An inventory item with this name already exists." }, 409);
+        }
+        return jsonResponse({ success: false, message: "Could not add the inventory item." }, 500);
+      }
+    }
+
+    // ADD INVENTORY SUPPLIER
+    if (url.pathname === "/api/admin/inventory/suppliers" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) {
+          return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        }
+        return await createInventorySupplier(request, env);
+      } catch (error) {
+        console.error("Inventory supplier creation failed:", error);
+        return jsonResponse({ success: false, message: "Could not add the supplier." }, 500);
+      }
+    }
+
+    // RECORD INVENTORY STOCK MOVEMENT
+    if (url.pathname === "/api/admin/inventory/movements" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) {
+          return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        }
+        return await recordInventoryMovement(request, env, owner);
+      } catch (error) {
+        console.error("Inventory movement failed:", error);
+        return jsonResponse({ success: false, message: "Could not record the stock movement." }, 500);
       }
     }
 
