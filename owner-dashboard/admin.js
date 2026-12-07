@@ -14,7 +14,8 @@ const API = {
     orders: "/api/admin/orders",
     payments: "/api/admin/payments",
     finance: "/api/admin/finance",
-    expenses: "/api/admin/finance/expenses"
+    expenses: "/api/admin/finance/expenses",
+    analytics: "/api/admin/analytics"
 };
 
 const pageNames = {
@@ -57,6 +58,7 @@ let orderFilter = "all";
 let paymentStatusFilter = "all";
 let paymentMethodFilter = "all";
 let financePeriod = "month";
+let analyticsPeriod = "month";
 
 let currentPaymentOrders = [];
 
@@ -327,6 +329,11 @@ function navigateTo(page) {
 
     if (page === "finance") {
         loadFinance();
+        return;
+    }
+
+    if (page === "analytics") {
+        loadAnalytics();
         return;
     }
 
@@ -1571,6 +1578,257 @@ async function submitExpense(event) {
         button.disabled = false;
         button.textContent = "Save Expense";
     }
+}
+
+
+
+// ==========================================
+// BUSINESS ANALYTICS
+// ==========================================
+
+async function loadAnalytics() {
+    pageContent.innerHTML = `
+        <div class="loading-state">Loading business analytics...</div>
+    `;
+
+    try {
+        const query = new URLSearchParams({
+            period: analyticsPeriod
+        });
+
+        const result = await apiRequest(
+            `${API.analytics}?${query.toString()}`
+        );
+
+        if (!result.success || !result.data) {
+            throw new Error(result.message || "Unable to load business analytics.");
+        }
+
+        if (currentPage !== "analytics") return;
+        renderAnalytics(result.data);
+
+    } catch (error) {
+        if (currentPage !== "analytics") return;
+
+        pageContent.innerHTML = `
+            <div class="page-intro">
+                <div>
+                    <h2>Business Analytics</h2>
+                    <p>Understand your restaurant's sales performance.</p>
+                </div>
+                <button class="button button-quiet" id="refresh-analytics">↻ Try again</button>
+            </div>
+            <div class="error-state">${escapeHTML(error.message)}</div>
+        `;
+
+        document.getElementById("refresh-analytics")
+            .addEventListener("click", loadAnalytics);
+    }
+}
+
+function analyticsPeriodName(period) {
+    const labels = {
+        today: "Today",
+        week: "This week",
+        month: "This month",
+        year: "This year",
+        all: "All time"
+    };
+
+    return labels[period] || "Selected period";
+}
+
+function analyticsChangeLabel(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) {
+        return "No previous-period comparison";
+    }
+
+    const number = Number(value);
+    const sign = number > 0 ? "+" : "";
+    return `${sign}${number.toFixed(1)}% vs previous period`;
+}
+
+function analyticsTrendLabel(value, period) {
+    if (!value) return "—";
+
+    const text = String(value);
+    const isMonthly = /^\d{4}-\d{2}$/.test(text);
+    const date = new Date(
+        (isMonthly ? `${text}-01` : text) + "T00:00:00+08:00"
+    );
+
+    if (Number.isNaN(date.getTime())) return text;
+
+    return new Intl.DateTimeFormat("en-MY", isMonthly
+        ? { month: "short", year: "2-digit", timeZone: "Asia/Kuala_Lumpur" }
+        : { day: "numeric", month: "short", timeZone: "Asia/Kuala_Lumpur" }
+    ).format(date);
+}
+
+function renderAnalytics(data) {
+    if (currentPage !== "analytics") return;
+
+    const summary = data.summary || {};
+    const bestSellers = Array.isArray(data.bestSellers) ? data.bestSellers : [];
+    const categories = Array.isArray(data.categoryPerformance)
+        ? data.categoryPerformance : [];
+    const trend = Array.isArray(data.salesTrend) ? data.salesTrend : [];
+
+    const periodLabels = {
+        today: "Today",
+        week: "This week",
+        month: "This month",
+        year: "This year",
+        all: "All time"
+    };
+
+    const bestSellerRows = bestSellers.length
+        ? bestSellers.map((item, index) => `
+            <tr>
+                <td>${index + 1}</td>
+                <td><strong>${escapeHTML(item.itemName || "Unnamed item")}</strong></td>
+                <td>${escapeHTML(item.category || "Uncategorised")}</td>
+                <td>${Number(item.quantitySold || 0)}</td>
+                <td><strong>${formatRM(item.revenueSen)}</strong></td>
+            </tr>
+        `).join("")
+        : `<tr><td colspan="5">No paid item sales recorded for this period.</td></tr>`;
+
+    const categoryRows = categories.length
+        ? categories.map(item => `
+            <tr>
+                <td><strong>${escapeHTML(item.category || "Uncategorised")}</strong></td>
+                <td>${Number(item.quantitySold || 0)}</td>
+                <td><strong>${formatRM(item.revenueSen)}</strong></td>
+            </tr>
+        `).join("")
+        : `<tr><td colspan="3">No paid category sales recorded for this period.</td></tr>`;
+
+    const maxTrendSales = Math.max(
+        1,
+        ...trend.map(item => Number(item.salesSen || 0))
+    );
+
+    const trendBars = trend.length
+        ? trend.map(item => {
+            const sales = Number(item.salesSen || 0);
+            const height = sales > 0
+                ? Math.max(5, (sales / maxTrendSales) * 100)
+                : 3;
+
+            return `
+                <div style="display:flex;flex:0 0 54px;min-width:54px;flex-direction:column;justify-content:flex-end;align-items:center;gap:7px">
+                    <span style="font-size:10px;color:#64748b;white-space:nowrap">${formatRM(sales)}</span>
+                    <div style="height:130px;width:26px;display:flex;align-items:flex-end;background:#edf1f5;border-radius:7px 7px 3px 3px;overflow:hidden">
+                        <div style="width:100%;height:${height.toFixed(1)}%;background:#47728f;border-radius:7px 7px 3px 3px"></div>
+                    </div>
+                    <span style="font-size:10px;color:#64748b;white-space:nowrap">${escapeHTML(analyticsTrendLabel(item.date, data.period))}</span>
+                    <span style="font-size:10px;color:#64748b">${Number(item.orderCount || 0)} orders</span>
+                </div>
+            `;
+        }).join("")
+        : `<div class="empty-state">No paid sales recorded for this period yet.</div>`;
+
+    pageContent.innerHTML = `
+        <div class="page-intro">
+            <div>
+                <h2>Business Analytics</h2>
+                <p>Understand sales performance and customer ordering patterns.</p>
+            </div>
+            <button class="button button-quiet" id="refresh-analytics">↻ Refresh</button>
+        </div>
+
+        <article class="panel" style="margin-bottom:16px">
+            <div class="panel-header">
+                <h3>Analytics Period</h3>
+                <span>${escapeHTML(periodLabels[data.period] || analyticsPeriodName(analyticsPeriod))}</span>
+            </div>
+            <select id="analytics-period" aria-label="Select analytics period"
+                style="width:100%;max-width:260px;padding:11px;border:1px solid #e5eaf0;border-radius:9px;background:white">
+                <option value="today">Today</option>
+                <option value="week">This week</option>
+                <option value="month">This month</option>
+                <option value="year">This year</option>
+                <option value="all">All time</option>
+            </select>
+            <p class="metric-note" style="margin-top:12px">
+                Data from ${escapeHTML(data.startDate || "—")} to ${escapeHTML(data.endDate || "—")}
+            </p>
+        </article>
+
+        <section class="metric-grid">
+            <article class="metric-card">
+                <div class="metric-top">Paid Sales <span class="metric-symbol">RM</span></div>
+                <div class="metric-value">${formatRM(summary.paidSalesSen)}</div>
+                <div class="metric-note">${escapeHTML(analyticsChangeLabel(summary.salesChangePercent))}</div>
+            </article>
+            <article class="metric-card">
+                <div class="metric-top">Paid Orders <span class="metric-symbol">▤</span></div>
+                <div class="metric-value">${Number(summary.paidOrderCount || 0)}</div>
+                <div class="metric-note">${escapeHTML(analyticsChangeLabel(summary.orderCountChangePercent))}</div>
+            </article>
+            <article class="metric-card">
+                <div class="metric-top">Average Order Value <span class="metric-symbol">RM</span></div>
+                <div class="metric-value">${formatRM(summary.averageOrderValueSen)}</div>
+                <div class="metric-note">Average value per paid order</div>
+            </article>
+            <article class="metric-card">
+                <div class="metric-top">Sales Change <span class="metric-symbol">↗</span></div>
+                <div class="metric-value">${summary.salesChangePercent === null || summary.salesChangePercent === undefined ? "—" : `${Number(summary.salesChangePercent) > 0 ? "+" : ""}${Number(summary.salesChangePercent).toFixed(1)}%`}</div>
+                <div class="metric-note">Compared with the previous period</div>
+            </article>
+        </section>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Sales Trend</h3>
+                <span>${trend.length} data points</span>
+            </div>
+            <div style="display:flex;align-items:flex-end;gap:12px;overflow-x:auto;padding:14px 4px 8px;min-height:190px">
+                ${trendBars}
+            </div>
+        </article>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Best-Selling Menu Items</h3>
+                <span>Top ${bestSellers.length}</span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Rank</th><th>Menu Item</th><th>Category</th><th>Quantity Sold</th><th>Revenue</th></tr></thead>
+                    <tbody>${bestSellerRows}</tbody>
+                </table>
+            </div>
+        </article>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Category Performance</h3>
+                <span>${categories.length} categories</span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead><tr><th>Category</th><th>Quantity Sold</th><th>Revenue</th></tr></thead>
+                    <tbody>${categoryRows}</tbody>
+                </table>
+            </div>
+        </article>
+
+        <div class="finance-note" style="margin-top:16px">
+            ${escapeHTML(data.note || "Analytics are based on paid, non-cancelled orders. Unpaid and test orders are excluded.")}
+        </div>
+    `;
+
+    const periodSelect = document.getElementById("analytics-period");
+    periodSelect.value = analyticsPeriod;
+    periodSelect.addEventListener("change", function() {
+        analyticsPeriod = this.value;
+        loadAnalytics();
+    });
+
+    document.getElementById("refresh-analytics")
+        .addEventListener("click", loadAnalytics);
 }
 
 
