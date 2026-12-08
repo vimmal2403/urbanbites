@@ -1,7 +1,7 @@
 
 // ==========================================
 // URBAN BITES - OWNER DASHBOARD
-// DASHBOARD + ORDERS + PAYMENTS + FINANCE + INVENTORY
+// DASHBOARD + ORDERS + PAYMENTS + FINANCE + INVENTORY + REPORTS
 // ==========================================
 
 "use strict";
@@ -345,6 +345,11 @@ function navigateTo(page) {
 
     if (page === "inventory") {
         loadInventory();
+        return;
+    }
+
+    if (page === "reports") {
+        loadReports();
         return;
     }
 
@@ -2374,6 +2379,619 @@ function submitInventorySupplier(event) {
         address: document.getElementById("supplier-address").value.trim(),
         notes: document.getElementById("supplier-notes").value.trim()
     }, "supplier", "Save Supplier");
+}
+
+
+// ==========================================
+// BUSINESS REPORTS
+// Uses the existing Sales (analytics), Finance and Inventory APIs.
+// Every report is built into the same simple structure, so the
+// on-screen view, the CSV file and the PDF all show the same data.
+// ==========================================
+
+const REPORT_TYPES = {
+    sales: "Sales Report",
+    finance: "Expense & Profit Report",
+    inventory: "Inventory Report"
+};
+
+const REPORT_PERIODS = {
+    today: "Today",
+    week: "Weekly",
+    month: "Monthly",
+    all: "All time"
+};
+
+let reportType = "sales";
+let reportPeriod = "month";
+let currentReport = null;
+let reportRequestId = 0;
+
+// Money cell: "t" is shown on screen/PDF, "c" is the plain number for CSV.
+function moneyCell(sen) {
+    return {
+        t: formatRM(sen),
+        c: (Number(sen || 0) / 100).toFixed(2)
+    };
+}
+
+function percentText(value) {
+    if (value === null || value === undefined) return "—";
+    return (value > 0 ? "+" : "") + Number(value).toFixed(1) + "%";
+}
+
+function reportDay(value) {
+    const text = String(value || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return String(value || "—");
+
+    return new Date(text + "T00:00:00Z").toLocaleDateString("en-MY", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        timeZone: "UTC"
+    });
+}
+
+function reportTrendLabel(value) {
+    if (/^\d{4}-\d{2}$/.test(value)) {
+        return new Date(value + "-01T00:00:00Z").toLocaleDateString("en-MY", {
+            month: "long",
+            year: "numeric",
+            timeZone: "UTC"
+        });
+    }
+    return reportDay(value);
+}
+
+function reportPeriodLabel(period, data) {
+    if (period === "all") return "All time";
+
+    let endDate = data.endDate;
+
+    // Weekly = Monday to Sunday. Monthly = 1st to last day of the month.
+    if (period === "week") {
+        endDate = new Date(
+            new Date(data.startDate + "T00:00:00Z").getTime() + 6 * 86400000
+        ).toISOString().slice(0, 10);
+    }
+
+    if (period === "month") {
+        const [year, month] = data.startDate.split("-").map(Number);
+        endDate = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+    }
+
+    const range = data.startDate === endDate
+        ? reportDay(data.startDate)
+        : reportDay(data.startDate) + " – " + reportDay(endDate);
+
+    return REPORT_PERIODS[period] + " (" + range + ")";
+}
+
+// ---------- Build each report ----------
+
+async function buildSalesReport(period) {
+    const result = await apiRequest(
+        `${API.analytics}?${new URLSearchParams({ period })}`
+    );
+
+    if (!result.success) throw new Error("Unable to load sales data.");
+
+    const data = result.data;
+    const s = data.summary || {};
+    const monthly = period === "year" || period === "all";
+
+    const notes = [
+        "Includes real, paid, non-cancelled orders only. Test orders and unpaid orders are excluded."
+    ];
+
+    if (data.comparison) {
+        notes.push(
+            "Previous period used for comparison: " +
+            reportDay(data.comparison.startDate) + " – " +
+            reportDay(data.comparison.endDate) + "."
+        );
+    }
+
+    return {
+        title: "Sales Report",
+        period: reportPeriodLabel(period, data),
+        sections: [
+            {
+                heading: "Summary",
+                columns: ["Measure", "Value"],
+                right: [1],
+                rows: [
+                    ["Paid orders", String(s.paidOrderCount || 0)],
+                    ["Total sales", moneyCell(s.paidSalesSen)],
+                    ["Average order value", moneyCell(s.averageOrderValueSen)],
+                    ["Sales vs previous period", percentText(s.salesChangePercent)],
+                    ["Orders vs previous period", percentText(s.orderCountChangePercent)]
+                ]
+            },
+            {
+                heading: monthly ? "Monthly sales" : "Daily sales",
+                columns: [monthly ? "Month" : "Date", "Orders", "Sales"],
+                right: [1, 2],
+                rows: (data.salesTrend || []).map(row => [
+                    reportTrendLabel(row.date),
+                    row.orderCount,
+                    moneyCell(row.salesSen)
+                ])
+            },
+            {
+                heading: "Best-selling items (top 10)",
+                columns: ["#", "Item", "Category", "Qty sold", "Revenue"],
+                right: [0, 3, 4],
+                rows: (data.bestSellers || []).map((row, index) => [
+                    index + 1,
+                    row.itemName,
+                    row.category,
+                    row.quantitySold,
+                    moneyCell(row.revenueSen)
+                ])
+            },
+            {
+                heading: "Sales by category",
+                columns: ["Category", "Qty sold", "Revenue"],
+                right: [1, 2],
+                rows: (data.categoryPerformance || []).map(row => [
+                    row.category,
+                    row.quantitySold,
+                    moneyCell(row.revenueSen)
+                ])
+            }
+        ],
+        notes
+    };
+}
+
+async function buildFinanceReport(period) {
+    const result = await apiRequest(
+        `${API.finance}?${new URLSearchParams({ period })}`
+    );
+
+    if (!result.success) throw new Error("Unable to load financial data.");
+
+    const data = result.data;
+    const s = data.summary || {};
+    const expenses = data.expenses || [];
+    const totalExpenses = Number(s.expensesSen || 0);
+
+    const notes = [
+        "Cash-basis management estimate: cash surplus = payments received − refunds − recorded expenses. " +
+        "This is not a full statutory profit statement. Taxes, stock valuation, depreciation and unrecorded expenses are not included."
+    ];
+
+    if (Number(s.expenseCount || 0) > expenses.length) {
+        notes.push(
+            `The expense list shows the latest ${expenses.length} of ${s.expenseCount} expenses. ` +
+            "All totals include every expense."
+        );
+    }
+
+    return {
+        title: "Expense & Profit Report",
+        period: reportPeriodLabel(period, data),
+        sections: [
+            {
+                heading: "Summary",
+                columns: ["Measure", "Value"],
+                right: [1],
+                rows: [
+                    ["Payments received", moneyCell(s.grossRevenueSen)],
+                    ["Refunds", moneyCell(s.refundedSen)],
+                    ["Net revenue", moneyCell(s.netRevenueSen)],
+                    ["Expenses", moneyCell(s.expensesSen)],
+                    ["Cash surplus", moneyCell(s.profitSen)],
+                    ["Unpaid orders (outstanding)", moneyCell(s.outstandingSen)],
+                    ["Number of unpaid orders", String(s.outstandingCount || 0)]
+                ]
+            },
+            {
+                heading: "Expenses by category",
+                columns: ["Category", "Records", "Total", "Share"],
+                right: [1, 2, 3],
+                rows: (data.categoryTotals || []).map(item => [
+                    categoryName(item.category),
+                    Number(item.transaction_count || 0),
+                    moneyCell(item.total_sen),
+                    totalExpenses > 0
+                        ? (Number(item.total_sen || 0) / totalExpenses * 100).toFixed(1) + "%"
+                        : "—"
+                ])
+            },
+            {
+                heading: "Expense records",
+                columns: ["Date", "Category", "Description", "Supplier", "Method", "Reference", "Amount"],
+                right: [6],
+                rows: expenses.map(expense => [
+                    reportDay(expense.expense_date),
+                    categoryName(expense.category),
+                    expense.description || "—",
+                    expense.supplier || "—",
+                    expense.payment_method ? methodName(expense.payment_method) : "—",
+                    expense.reference || "—",
+                    moneyCell(expense.amount_sen)
+                ])
+            }
+        ],
+        notes
+    };
+}
+
+async function buildInventoryReport() {
+    const result = await apiRequest(API.inventory);
+
+    if (!result.success) throw new Error("Unable to load inventory data.");
+
+    const data = result.data;
+    const s = data.summary || {};
+    const items = data.items || [];
+    const movements = data.movements || [];
+
+    const restock = items
+        .filter(item => inventoryStatus(item).label !== "In stock")
+        .sort((a, b) => a.quantity - b.quantity);
+
+    const sections = [
+        {
+            heading: "Summary",
+            columns: ["Measure", "Value"],
+            right: [1],
+            rows: [
+                ["Active ingredients", String(s.itemCount || 0)],
+                ["Low stock", String(s.lowStockCount || 0)],
+                ["Out of stock", String(s.outOfStockCount || 0)],
+                ["Total stock value", moneyCell(s.stockValueSen)]
+            ]
+        }
+    ];
+
+    if (restock.length) {
+        sections.push({
+            heading: "Needs restocking",
+            columns: ["Ingredient", "In stock", "Reorder level", "Supplier", "Status"],
+            right: [1, 2],
+            rows: restock.map(item => [
+                item.name,
+                formatQty(item.quantity) + " " + item.unit,
+                formatQty(item.reorder_level) + " " + item.unit,
+                item.supplier_name || "—",
+                inventoryStatus(item).label
+            ])
+        });
+    }
+
+    sections.push(
+        {
+            heading: "Stock levels",
+            columns: ["Ingredient", "Category", "In stock", "Reorder level", "Cost / unit", "Value", "Supplier", "Status"],
+            right: [2, 3, 4, 5],
+            rows: items.map(item => [
+                item.name,
+                item.category,
+                formatQty(item.quantity) + " " + item.unit,
+                formatQty(item.reorder_level) + " " + item.unit,
+                moneyCell(item.cost_per_unit_sen),
+                moneyCell(Math.round(item.quantity * item.cost_per_unit_sen)),
+                item.supplier_name || "—",
+                inventoryStatus(item).label
+            ])
+        },
+        {
+            heading: "Recent stock movements (latest 50)",
+            columns: ["Date", "Ingredient", "Type", "Quantity", "Cost / unit", "Reference", "Recorded by"],
+            right: [3, 4],
+            rows: movements.map(movement => [
+                formatDate(movement.created_at),
+                movement.item_name,
+                INVENTORY_TYPES[movement.movement_type] || movement.movement_type,
+                formatQty(movement.quantity) + " " + movement.unit,
+                movement.cost_per_unit_sen === null ? "—" : moneyCell(movement.cost_per_unit_sen),
+                movement.reference || "—",
+                movement.recorded_by_name || "—"
+            ])
+        }
+    );
+
+    return {
+        title: "Inventory Report",
+        period: "Stock position on " + formatDate(new Date().toISOString()),
+        sections,
+        notes: ["Stock value = quantity × cost per unit. Low stock means at or below the reorder level."]
+    };
+}
+
+async function buildReport(type, period) {
+    let report;
+
+    if (type === "finance") report = await buildFinanceReport(period);
+    else if (type === "inventory") report = await buildInventoryReport();
+    else report = await buildSalesReport(period);
+
+    report.generated = formatDate(new Date().toISOString());
+
+    if (type !== "inventory" && (period === "week" || period === "month")) {
+        report.notes.push(
+            "This report covers the full week or month shown. Figures include everything recorded up to the time it was generated."
+        );
+    }
+
+    report.fileName = `urban-bites-${type}-report-` +
+        (type === "inventory" ? "" : period + "-") + todayMY();
+
+    return report;
+}
+
+// ---------- Show a report (screen, CSV, PDF) ----------
+
+function reportCell(cell) {
+    if (cell && typeof cell === "object") return cell.t;
+    if (typeof cell === "number") {
+        return cell.toLocaleString("en-MY", { maximumFractionDigits: 3 });
+    }
+    return String(cell ?? "—");
+}
+
+function reportTableHTML(section) {
+    const right = section.right || [];
+    const align = index => right.includes(index) ? ' style="text-align:right"' : "";
+
+    const head = section.columns
+        .map((column, index) => `<th${align(index)}>${escapeHTML(column)}</th>`)
+        .join("");
+
+    const body = section.rows.length
+        ? section.rows.map(row => `
+            <tr>${row.map((cell, index) =>
+                `<td${align(index)}>${escapeHTML(reportCell(cell))}</td>`
+            ).join("")}</tr>
+        `).join("")
+        : `<tr><td colspan="${section.columns.length}">No records for this period.</td></tr>`;
+
+    return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function reportScreenHTML(report) {
+    return `
+        <article class="panel">
+            <div class="panel-header">
+                <h3>${escapeHTML(report.title)}</h3>
+                <span>${escapeHTML(report.period)}</span>
+            </div>
+            <p class="muted" style="margin:0;font-size:11px">
+                Generated ${escapeHTML(report.generated)}
+            </p>
+        </article>
+
+        ${report.sections.map(section => `
+            <article class="panel" style="margin-top:16px">
+                <div class="panel-header">
+                    <h3>${escapeHTML(section.heading)}</h3>
+                </div>
+                <div class="table-wrap">${reportTableHTML(section)}</div>
+            </article>
+        `).join("")}
+
+        <div class="finance-note">
+            ${report.notes.map(note => `<div>${escapeHTML(note)}</div>`).join("")}
+        </div>
+    `;
+}
+
+function reportPrintHTML(report) {
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${escapeHTML(report.fileName)}</title>
+<style>
+@page { margin: 14mm; }
+body { margin: 0; color: #1c2b39; font: 12px/1.45 Arial, Helvetica, sans-serif; }
+.brand { color: #5b6b7b; font-size: 11px; font-weight: 700; letter-spacing: .12em; }
+h1 { margin: 4px 0 2px; font-size: 22px; }
+.meta { margin: 0 0 12px; color: #667687; }
+h2 { margin: 20px 0 6px; font-size: 14px; break-after: avoid; }
+table { width: 100%; border-collapse: collapse; }
+th { padding: 6px; background: #172f46; color: #fff; font-size: 10px; letter-spacing: .04em;
+     text-align: left; text-transform: uppercase;
+     -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+td { padding: 6px; border-bottom: 1px solid #dde3ea; vertical-align: top; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+.note { margin-top: 18px; padding: 10px; border: 1px solid #e3d9bd; background: #fffaf0; font-size: 11px; }
+</style>
+</head>
+<body>
+<div class="brand">URBAN BITES · RESTAURANT MANAGEMENT</div>
+<h1>${escapeHTML(report.title)}</h1>
+<p class="meta">${escapeHTML(report.period)} · Generated ${escapeHTML(report.generated)}</p>
+${report.sections.map(section => `
+<h2>${escapeHTML(section.heading)}</h2>
+${reportTableHTML(section)}
+`).join("")}
+<div class="note">${report.notes.map(note => `<div>${escapeHTML(note)}</div>`).join("")}</div>
+</body>
+</html>`;
+}
+
+function reportCSV(report) {
+    const clean = value => {
+        let text = value && typeof value === "object"
+            ? value.c
+            : String(value ?? "");
+
+        // Stops spreadsheet programs from running text that starts with = + - @
+        if (!/^[+-]?\d+(\.\d+)?%?$/.test(text) && /^[=+\-@]/.test(text)) {
+            text = "'" + text;
+        }
+
+        return /[",\r\n]/.test(text)
+            ? '"' + text.replace(/"/g, '""') + '"'
+            : text;
+    };
+
+    const lines = [];
+    const add = row => lines.push(row.map(clean).join(","));
+
+    add(["Urban Bites - " + report.title]);
+    add(["Period", report.period]);
+    add(["Generated", report.generated]);
+    add(["All money amounts are in Malaysian Ringgit (RM)."]);
+    lines.push("");
+
+    report.sections.forEach(section => {
+        add([section.heading]);
+        add(section.columns);
+        section.rows.forEach(add);
+        lines.push("");
+    });
+
+    report.notes.forEach(note => add(["Note", note]));
+
+    return "\uFEFF" + lines.join("\r\n");
+}
+
+function downloadReportCSV() {
+    if (!currentReport) return;
+
+    const blob = new Blob([reportCSV(currentReport)], {
+        type: "text/csv;charset=utf-8"
+    });
+
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = currentReport.fileName + ".csv";
+
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function printReport() {
+    if (!currentReport) return;
+
+    const printWindow = window.open("", "_blank");
+
+    if (!printWindow) {
+        alert("Please allow pop-ups for this website, then try again.");
+        return;
+    }
+
+    printWindow.document.write(reportPrintHTML(currentReport));
+    printWindow.document.close();
+    printWindow.focus();
+
+    setTimeout(() => printWindow.print(), 400);
+}
+
+// ---------- Reports page ----------
+
+async function generateReport() {
+    const requestId = ++reportRequestId;
+    const output = document.getElementById("report-output");
+    const csvButton = document.getElementById("report-csv");
+    const pdfButton = document.getElementById("report-pdf");
+
+    currentReport = null;
+    csvButton.disabled = true;
+    pdfButton.disabled = true;
+
+    output.innerHTML = `<div class="loading-state">Preparing report...</div>`;
+
+    try {
+        const report = await buildReport(reportType, reportPeriod);
+
+        if (requestId !== reportRequestId || currentPage !== "reports") return;
+
+        currentReport = report;
+        output.innerHTML = reportScreenHTML(report);
+        csvButton.disabled = false;
+        pdfButton.disabled = false;
+
+    } catch (error) {
+        if (requestId !== reportRequestId || currentPage !== "reports") return;
+
+        output.innerHTML = `
+            <div class="error-state">${escapeHTML(error.message)}</div>
+        `;
+    }
+}
+
+function loadReports() {
+    const typeOptions = Object.entries(REPORT_TYPES).map(([value, label]) =>
+        `<option value="${value}">${escapeHTML(label)}</option>`
+    ).join("");
+
+    const periodOptions = Object.entries(REPORT_PERIODS).map(([value, label]) =>
+        `<option value="${value}">${escapeHTML(label)}</option>`
+    ).join("");
+
+    const labelStyle = "display:block;margin-bottom:6px;font-size:12px;font-weight:700;color:#3d4b59";
+
+    pageContent.innerHTML = `
+        <div class="page-intro">
+            <div>
+                <h2>Business Reports</h2>
+                <p>Create a report, download it as CSV, or save it as a PDF.</p>
+            </div>
+        </div>
+
+        <article class="panel">
+            <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end">
+                <div style="flex:1;min-width:200px">
+                    <label for="report-type" style="${labelStyle}">Report</label>
+                    <select id="report-type" style="${FIELD_STYLE}">${typeOptions}</select>
+                </div>
+
+                <div id="report-period-wrap" style="flex:1;min-width:160px">
+                    <label for="report-period" style="${labelStyle}">Period</label>
+                    <select id="report-period" style="${FIELD_STYLE}">${periodOptions}</select>
+                </div>
+
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="button button-quiet" id="report-csv" type="button"
+                        style="min-height:44px" disabled>Download CSV</button>
+                    <button class="button button-primary" id="report-pdf" type="button"
+                        style="min-height:44px;margin-top:0" disabled>Save as PDF</button>
+                </div>
+            </div>
+
+            <p class="muted" style="margin:12px 0 0;font-size:11px">
+                Save as PDF opens your browser’s print window. Choose “Save as PDF” as the destination.
+            </p>
+        </article>
+
+        <div id="report-output" style="margin-top:16px"></div>
+    `;
+
+    const typeSelect = document.getElementById("report-type");
+    const periodSelect = document.getElementById("report-period");
+    const periodWrap = document.getElementById("report-period-wrap");
+
+    typeSelect.value = reportType;
+    periodSelect.value = reportPeriod;
+    periodWrap.hidden = reportType === "inventory";
+
+    typeSelect.addEventListener("change", function() {
+        reportType = this.value;
+        periodWrap.hidden = reportType === "inventory";
+        generateReport();
+    });
+
+    periodSelect.addEventListener("change", function() {
+        reportPeriod = this.value;
+        generateReport();
+    });
+
+    document.getElementById("report-csv")
+        .addEventListener("click", downloadReportCSV);
+    document.getElementById("report-pdf")
+        .addEventListener("click", printReport);
+
+    generateReport();
 }
 
 
