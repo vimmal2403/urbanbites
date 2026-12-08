@@ -186,6 +186,48 @@ function categoryName(category) {
     return EXPENSE_CATEGORIES[category] || category || "Other";
 }
 
+
+// ==========================================
+// ORDER ITEM DETAILS DISPLAY
+// ==========================================
+
+function renderOrderItems(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+        return `<span class="muted">No item details available</span>`;
+    }
+
+    return `
+        <div style="min-width:220px;display:grid;gap:8px;white-space:normal">
+            ${items.map(item => {
+                const name = escapeHTML(item.item_name || "Menu item");
+                const quantity = Math.max(0, Number(item.quantity || 0));
+                const unitPrice = formatRM(item.unit_price_sen);
+                const subtotal = formatRM(item.subtotal_sen);
+                const remarks = String(item.remarks || "").trim();
+
+                return `
+                    <div style="padding:8px 10px;border:1px solid #e8edf2;border-radius:8px;background:#fbfcfd">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
+                            <div>
+                                <strong>${name}</strong>
+                                <div style="margin-top:3px;color:#64748b;font-size:11px">
+                                    Qty: ${quantity} × ${unitPrice}
+                                </div>
+                            </div>
+                            <strong style="white-space:nowrap">${subtotal}</strong>
+                        </div>
+                        ${remarks ? `
+                            <div style="margin-top:6px;color:#765b2c;font-size:11px;line-height:1.45">
+                                <strong>Remark:</strong> ${escapeHTML(remarks)}
+                            </div>
+                        ` : ""}
+                    </div>
+                `;
+            }).join("")}
+        </div>
+    `;
+}
+
 async function apiRequest(url, options = {}) {
     const response = await fetch(url, {
         ...options,
@@ -480,6 +522,7 @@ function renderDashboard(data) {
                 <td>#${Number(order.id)}</td>
                 <td>${escapeHTML(order.customer_name)}</td>
                 <td>${escapeHTML(order.table_number || "—")}</td>
+                <td>${renderOrderItems(order.items)}</td>
                 <td>${formatRM(order.total_amount_sen)}</td>
                 <td>
                     <span class="status ${escapeHTML(order.payment_status)}">
@@ -489,7 +532,7 @@ function renderDashboard(data) {
                 <td>${formatDate(order.created_at_myt)}</td>
             </tr>
         `).join("")
-        : `<tr><td colspan="6">No customer orders yet.</td></tr>`;
+        : `<tr><td colspan="7">No customer orders yet.</td></tr>`;
 
     pageContent.innerHTML = `
         <div class="page-intro">
@@ -594,6 +637,7 @@ function renderDashboard(data) {
                             <th>Order</th>
                             <th>Customer</th>
                             <th>Table</th>
+                            <th>Items ordered</th>
                             <th>Total</th>
                             <th>Payment</th>
                             <th>Date</th>
@@ -656,6 +700,7 @@ function renderOrders(orders) {
                 <td>#${Number(order.id)}</td>
                 <td>${escapeHTML(order.customer_name)}</td>
                 <td>${escapeHTML(order.table_number || "—")}</td>
+                <td>${renderOrderItems(order.items)}</td>
                 <td><strong>${formatRM(order.total_amount_sen)}</strong></td>
                 <td>
                     <span class="status ${escapeHTML(order.payment_status)}">
@@ -670,7 +715,7 @@ function renderOrders(orders) {
                 <td>${formatDate(order.created_at_myt)}</td>
             </tr>
         `).join("")
-        : `<tr><td colspan="7">No orders found.</td></tr>`;
+        : `<tr><td colspan="8">No orders found.</td></tr>`;
 
     pageContent.innerHTML = `
         <div class="page-intro">
@@ -705,6 +750,7 @@ function renderOrders(orders) {
                             <th>Order ID</th>
                             <th>Customer</th>
                             <th>Table</th>
+                            <th>Items ordered</th>
                             <th>Total</th>
                             <th>Payment</th>
                             <th>Order Status</th>
