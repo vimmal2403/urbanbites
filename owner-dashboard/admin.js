@@ -21,7 +21,12 @@ const API = {
     inventorySuppliers: "/api/admin/inventory/suppliers",
     inventoryMovements: "/api/admin/inventory/movements",
     aiGenerate: "/api/admin/ai/generate",
-    aiPdf: "/api/admin/ai/pdf"
+    aiPdf: "/api/admin/ai/pdf",
+    settings: "/api/admin/settings",
+    settingsProfile: "/api/admin/settings/profile",
+    settingsPassword: "/api/admin/settings/password",
+    settingsRestaurant: "/api/admin/settings/restaurant",
+    settingsPreferences: "/api/admin/settings/preferences",
 };
 
 const pageNames = {
@@ -70,6 +75,9 @@ let inventoryData = null;
 let aiTool = "quotation";
 let aiCurrentDocument = null;
 let aiRequestId = 0;
+let settingsData = null;
+let settingsActiveTab = "account";
+let settingsEditingMenuId = null;
 
 let currentPaymentOrders = [];
 
@@ -140,6 +148,18 @@ function formatDate(value) {
     const date = new Date(dateText);
 
     if (Number.isNaN(date.getTime())) return "—";
+
+    if (settingsData?.preferences?.date_format === "YYYY-MM-DD") {
+        const parts = new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Asia/Kuala_Lumpur",
+            year: "numeric", month: "2-digit", day: "2-digit",
+            hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+        }).formatToParts(date).reduce((result, part) => {
+            result[part.type] = part.value;
+            return result;
+        }, {});
+        return `${parts.year}-${parts.month}-${parts.day}, ${parts.hour}:${parts.minute}`;
+    }
 
     return new Intl.DateTimeFormat("en-MY", {
         timeZone: "Asia/Kuala_Lumpur",
@@ -360,6 +380,11 @@ function navigateTo(page) {
 
     if (page === "ai") {
         loadAIAssistant();
+        return;
+    }
+
+    if (page === "settings") {
+        loadSettings();
         return;
     }
 
@@ -3018,8 +3043,17 @@ const AI_TOOL_LABELS = {
     pdf: "PDF Reader"
 };
 
-function loadAIAssistant() {
-    renderAIAssistant();
+async function loadAIAssistant() {
+    // Load saved restaurant details so quotation/invoice forms can start prefilled.
+    if (!settingsData) {
+        try {
+            const settingsResult = await apiRequest(API.settings);
+            if (settingsResult.success && settingsResult.data) settingsData = settingsResult.data;
+        } catch (error) {
+            // AI drafting remains available even before the Settings migration is installed.
+        }
+    }
+    if (currentPage === "ai") renderAIAssistant();
 }
 
 function aiField(id, label, options = {}) {
@@ -3051,10 +3085,10 @@ function aiCommercialFormHTML() {
         <form id="ai-document-form" class="ai-form">
             <div class="ai-section-label">Restaurant details</div>
             <div class="ai-form-grid">
-                ${aiField("ai-business-name", "Business name", { value: "Urban Bites", required: true, maxLength: 100 })}
-                ${aiField("ai-business-phone", "Business phone", { placeholder: "Optional contact number", maxLength: 40 })}
-                ${aiField("ai-business-email", "Business email", { type: "email", placeholder: "Optional email address", maxLength: 254 })}
-                ${aiField("ai-business-address", "Business address", { placeholder: "Restaurant address", maxLength: 250 })}
+                ${aiField("ai-business-name", "Business name", { value: settingsData?.restaurant?.restaurant_name || "Urban Bites", required: true, maxLength: 100 })}
+                ${aiField("ai-business-phone", "Business phone", { value: settingsData?.restaurant?.phone || "", placeholder: "Optional contact number", maxLength: 40 })}
+                ${aiField("ai-business-email", "Business email", { type: "email", value: settingsData?.restaurant?.email || "", placeholder: "Optional email address", maxLength: 254 })}
+                ${aiField("ai-business-address", "Business address", { value: settingsData?.restaurant?.address || "", placeholder: "Restaurant address", maxLength: 250 })}
             </div>
 
             <div class="ai-section-label">Customer details</div>
@@ -3289,7 +3323,12 @@ async function submitAIGeneration(event) {
         if (!result.success || !result.content) throw new Error(result.message || "The AI could not generate the document.");
         if (requestId !== aiRequestId || currentPage !== "ai") return;
 
-        const documentNumber = `UB-${aiTool === "quotation" ? "Q" : aiTool === "invoice" ? "INV" : aiTool.toUpperCase()}-${todayMY().replace(/-/g, "")}-${String(Date.now()).slice(-4)}`;
+        const configuredPrefix = aiTool === "quotation"
+            ? (settingsData?.preferences?.quotation_prefix || "QUO")
+            : aiTool === "invoice"
+                ? (settingsData?.preferences?.invoice_prefix || "INV")
+                : aiTool.toUpperCase();
+        const documentNumber = `UB-${configuredPrefix}-${todayMY().replace(/-/g, "")}-${String(Date.now()).slice(-4)}`;
         aiCurrentDocument = {
             type: aiTool,
             number: documentNumber,
@@ -3455,6 +3494,326 @@ function renderAIPdfPreview(doc, truncated) {
 }
 
 
+
+
+// ==========================================
+// RESTAURANT SETTINGS
+// ==========================================
+
+const SETTINGS_TABS = {
+    account: "Owner Account",
+    restaurant: "Restaurant Information",
+    menu: "Menu Management",
+    preferences: "System Preferences"
+};
+
+function settingsMessage(id, message, success = false) {
+    const element = document.getElementById(id);
+    if (!element) return;
+    element.textContent = message;
+    element.className = success ? "settings-message success" : "settings-message";
+}
+
+function settingsField(id, label, value, options = {}) {
+    const type = options.type || "text";
+    const placeholder = options.placeholder || "";
+    const maxLength = options.maxLength || 180;
+    const required = options.required ? "required" : "";
+    const help = options.help ? `<small class="settings-help">${escapeHTML(options.help)}</small>` : "";
+    return `
+        <div class="settings-field">
+            <label for="${id}">${escapeHTML(label)}</label>
+            <input id="${id}" name="${id}" type="${type}"
+                value="${escapeHTML(value ?? "")}" maxlength="${maxLength}"
+                placeholder="${escapeHTML(placeholder)}" ${required}>
+            ${help}
+        </div>
+    `;
+}
+
+function renderSettings(data) {
+    if (currentPage !== "settings") return;
+    settingsData = data || {};
+    const owner = settingsData.owner || currentOwner || {};
+    const restaurant = settingsData.restaurant || {};
+    const preferences = settingsData.preferences || {};
+    const menu = Array.isArray(settingsData.menu) ? settingsData.menu : [];
+
+    const tabs = Object.entries(SETTINGS_TABS).map(([key, label]) => `
+        <button type="button" class="settings-tab ${settingsActiveTab === key ? "active" : ""}"
+            data-settings-tab="${key}" aria-selected="${settingsActiveTab === key ? "true" : "false"}">
+            ${escapeHTML(label)}
+        </button>
+    `).join("");
+
+    const menuRows = menu.length ? menu.map(item => {
+        const available = Number(item.is_available) === 1;
+        return `
+            <tr>
+                <td><strong>${escapeHTML(item.name)}</strong><small class="settings-table-sub">${escapeHTML(item.description || "No description")}</small></td>
+                <td>${escapeHTML(item.category || "Other")}</td>
+                <td>${formatRM(item.price_sen)}</td>
+                <td><span class="status ${available ? "paid" : "unpaid"}">${available ? "Available" : "Unavailable"}</span></td>
+
+            </tr>
+        `;
+    }).join("") : `<tr><td colspan="4">No menu items found in the database.</td></tr>`;
+
+    pageContent.innerHTML = `
+        <div class="page-intro">
+            <div>
+                <h2>Restaurant Settings</h2>
+                <p>Manage your owner account, restaurant details, menu records and system preferences.</p>
+            </div>
+            <button type="button" class="button button-quiet" id="settings-refresh">↻ Refresh</button>
+        </div>
+
+        <div class="settings-tab-bar" role="tablist" aria-label="Settings sections">${tabs}</div>
+
+        <section class="settings-panel" data-settings-panel="account" ${settingsActiveTab !== "account" ? "hidden" : ""}>
+            <article class="panel">
+                <div class="settings-section-heading"><div><h3>Owner Profile</h3><p>Update the name and email address used for your owner account.</p></div></div>
+                <form id="settings-profile-form" class="settings-form">
+                    <div class="settings-form-grid">
+                        ${settingsField("settings-full-name", "Full name", owner.fullName || owner.full_name || "", {required:true,maxLength:80})}
+                        ${settingsField("settings-email", "Email address", owner.email || "", {type:"email",required:true,maxLength:254})}
+                        ${settingsField("settings-profile-current-password", "Confirm with current password", "", {type:"password",required:true,maxLength:128,placeholder:"Enter your current password"})}
+                    </div>
+                    <p class="settings-help">Your current password is required to change account details.</p>
+                    <button class="button button-primary" type="submit" id="settings-profile-submit">Save owner profile</button>
+                    <p class="settings-message" id="settings-profile-message" role="status"></p>
+                </form>
+            </article>
+
+            <article class="panel settings-panel-gap">
+                <div class="settings-section-heading"><div><h3>Change Password</h3><p>Use a strong password that you do not use on other websites.</p></div></div>
+                <form id="settings-password-form" class="settings-form">
+                    <div class="settings-form-grid">
+                        ${settingsField("settings-password-current", "Current password", "", {type:"password",required:true,maxLength:128})}
+                        ${settingsField("settings-password-new", "New password", "", {type:"password",required:true,maxLength:128,placeholder:"At least 12 characters"})}
+                        ${settingsField("settings-password-confirm", "Confirm new password", "", {type:"password",required:true,maxLength:128})}
+                    </div>
+                    <p class="settings-help">Changing your password will sign out other active sessions. This session will remain active.</p>
+                    <button class="button button-primary" type="submit" id="settings-password-submit">Update password</button>
+                    <p class="settings-message" id="settings-password-message" role="status"></p>
+                </form>
+            </article>
+        </section>
+
+        <section class="settings-panel" data-settings-panel="restaurant" ${settingsActiveTab !== "restaurant" ? "hidden" : ""}>
+            <article class="panel">
+                <div class="settings-section-heading"><div><h3>Restaurant Information</h3><p>These details can be used on quotations, invoices and business documents.</p></div></div>
+                <form id="settings-restaurant-form" class="settings-form">
+                    <div class="settings-form-grid">
+                        ${settingsField("settings-restaurant-name", "Restaurant name", restaurant.restaurant_name || "Urban Bites", {required:true,maxLength:120})}
+                        ${settingsField("settings-restaurant-phone", "Phone number", restaurant.phone || "", {maxLength:40,placeholder:"e.g. 03-1234 5678"})}
+                        ${settingsField("settings-restaurant-email", "Business email", restaurant.email || "", {type:"email",maxLength:254})}
+                        ${settingsField("settings-restaurant-website", "Website", restaurant.website || "", {type:"url",maxLength:200,placeholder:"https://example.com"})}
+                        ${settingsField("settings-registration-number", "Business registration number", restaurant.registration_number || "", {maxLength:80})}
+                    </div>
+                    <div class="settings-field">
+                        <label for="settings-restaurant-address">Restaurant address</label>
+                        <textarea id="settings-restaurant-address" maxlength="500" rows="3" placeholder="Enter the restaurant's full address">${escapeHTML(restaurant.address || "")}</textarea>
+                    </div>
+                    <button class="button button-primary" type="submit" id="settings-restaurant-submit">Save restaurant information</button>
+                    <p class="settings-message" id="settings-restaurant-message" role="status"></p>
+                </form>
+            </article>
+        </section>
+
+        <section class="settings-panel" data-settings-panel="menu" ${settingsActiveTab !== "menu" ? "hidden" : ""}>
+            <article class="panel">
+                <div class="panel-header"><h3>Menu Database (${menu.length})</h3><span>Current database records</span></div>
+                <div class="table-wrap">
+                    <table class="settings-menu-table">
+                        <thead><tr><th>Item</th><th>Category</th><th>Price</th><th>Status</th></tr></thead>
+                        <tbody>${menuRows.replace(/<td><div class="settings-row-actions">[\s\S]*?<\/div><\/td>/g, "")}</tbody>
+                    </table>
+                </div>
+                <div class="settings-sync-note">
+                    Menu management is currently view-only. The customer QR menu needs to be connected to the D1 menu database before editing prices or availability is safe. This prevents a customer seeing one price on the menu while the order backend calculates another. Once you share the latest customer menu JavaScript, we can connect it without changing the QR destination and then enable menu editing here.
+                </div>
+            </article>
+        </section>
+
+        <section class="settings-panel" data-settings-panel="preferences" ${settingsActiveTab !== "preferences" ? "hidden" : ""}>
+            <article class="panel">
+                <div class="settings-section-heading"><div><h3>System Preferences</h3><p>Choose how dates and business document references are displayed.</p></div></div>
+                <form id="settings-preferences-form" class="settings-form">
+                    <div class="settings-form-grid">
+                        <div class="settings-field"><label for="settings-currency">Currency</label><select id="settings-currency" disabled><option value="MYR" selected>MYR – Malaysian Ringgit (RM)</option></select><small class="settings-help">Urban Bites stores monetary values in sen and currently uses MYR.</small></div>
+                        <div class="settings-field"><label for="settings-timezone">Time zone</label><select id="settings-timezone" disabled><option value="Asia/Kuala_Lumpur" selected>Malaysia Time (Asia/Kuala_Lumpur)</option></select><small class="settings-help">Dates and times are currently handled using Malaysia Time.</small></div>
+                        <div class="settings-field"><label for="settings-date-format">Date display</label><select id="settings-date-format"><option value="DD MMM YYYY">08 Dec 2026</option><option value="YYYY-MM-DD">2026-12-08</option></select></div>
+                        ${settingsField("settings-quotation-prefix", "Quotation reference prefix", preferences.quotation_prefix || "QUO", {required:true,maxLength:12,placeholder:"QUO"})}
+                        ${settingsField("settings-invoice-prefix", "Invoice reference prefix", preferences.invoice_prefix || "INV", {required:true,maxLength:12,placeholder:"INV"})}
+                    </div>
+                    <button class="button button-primary" type="submit" id="settings-preferences-submit">Save preferences</button>
+                    <p class="settings-message" id="settings-preferences-message" role="status"></p>
+                </form>
+                <div class="settings-sync-note">Currency and time zone are locked to MYR and Malaysia Time so they remain consistent with your existing finance, payment and reporting calculations.</div>
+            </article>
+        </section>
+    `;
+
+    const dateFormat = document.getElementById("settings-date-format");
+    dateFormat.value = preferences.date_format || "DD MMM YYYY";
+
+    pageContent.querySelectorAll("[data-settings-tab]").forEach(button => {
+        button.addEventListener("click", () => {
+            settingsActiveTab = button.dataset.settingsTab;
+            pageContent.querySelectorAll("[data-settings-tab]").forEach(tab => {
+                const active = tab.dataset.settingsTab === settingsActiveTab;
+                tab.classList.toggle("active", active);
+                tab.setAttribute("aria-selected", active ? "true" : "false");
+            });
+            pageContent.querySelectorAll("[data-settings-panel]").forEach(panel => {
+                panel.hidden = panel.dataset.settingsPanel !== settingsActiveTab;
+            });
+        });
+    });
+
+    document.getElementById("settings-refresh").addEventListener("click", loadSettings);
+    document.getElementById("settings-profile-form").addEventListener("submit", submitSettingsProfile);
+    document.getElementById("settings-password-form").addEventListener("submit", submitSettingsPassword);
+    document.getElementById("settings-restaurant-form").addEventListener("submit", submitRestaurantSettings);
+    document.getElementById("settings-preferences-form").addEventListener("submit", submitSystemPreferences);
+
+}
+
+async function loadSettings() {
+    pageContent.innerHTML = `<div class="loading-state">Loading restaurant settings...</div>`;
+    try {
+        const result = await apiRequest(API.settings);
+        if (!result.success || !result.data) throw new Error(result.message || "Unable to load settings.");
+        if (currentPage !== "settings") return;
+        renderSettings(result.data);
+    } catch (error) {
+        if (currentPage !== "settings") return;
+        pageContent.innerHTML = `
+            <div class="page-intro"><div><h2>Restaurant Settings</h2><p>Manage your restaurant configuration.</p></div>
+            <button class="button button-quiet" id="settings-try-again">↻ Try again</button></div>
+            <div class="error-state">${escapeHTML(error.message)}</div>
+            <p class="muted">If this is the first time opening Settings, make sure the Settings database setup SQL has been run in Cloudflare D1.</p>
+        `;
+        document.getElementById("settings-try-again").addEventListener("click", loadSettings);
+    }
+}
+
+async function submitSettingsProfile(event) {
+    event.preventDefault();
+    const button = document.getElementById("settings-profile-submit");
+    const body = {
+        fullName: document.getElementById("settings-full-name").value.trim(),
+        email: document.getElementById("settings-email").value.trim(),
+        currentPassword: document.getElementById("settings-profile-current-password").value
+    };
+    button.disabled = true;
+    button.textContent = "Saving...";
+    settingsMessage("settings-profile-message", "");
+    try {
+        const result = await apiRequest(API.settingsProfile, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+        currentOwner = result.owner || currentOwner;
+        if (currentOwner) {
+            document.getElementById("owner-name").textContent = currentOwner.fullName || "Owner";
+            document.getElementById("owner-email").textContent = currentOwner.email || "";
+            document.getElementById("owner-avatar").textContent = (currentOwner.fullName || "O").charAt(0).toUpperCase();
+        }
+        document.getElementById("settings-profile-current-password").value = "";
+        settingsMessage("settings-profile-message", result.message || "Owner profile updated.", true);
+    } catch (error) {
+        settingsMessage("settings-profile-message", error.message);
+    } finally {
+        button.disabled = false;
+        button.textContent = "Save owner profile";
+    }
+}
+
+async function submitSettingsPassword(event) {
+    event.preventDefault();
+    const button = document.getElementById("settings-password-submit");
+    const currentPassword = document.getElementById("settings-password-current").value;
+    const newPassword = document.getElementById("settings-password-new").value;
+    const confirmPassword = document.getElementById("settings-password-confirm").value;
+    if (newPassword !== confirmPassword) {
+        settingsMessage("settings-password-message", "The new passwords do not match.");
+        return;
+    }
+    if (newPassword.length < 12) {
+        settingsMessage("settings-password-message", "New password must contain at least 12 characters.");
+        return;
+    }
+    button.disabled = true;
+    button.textContent = "Updating...";
+    settingsMessage("settings-password-message", "");
+    try {
+        const result = await apiRequest(API.settingsPassword, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ currentPassword, newPassword })
+        });
+        document.getElementById("settings-password-form").reset();
+        settingsMessage("settings-password-message", result.message || "Password updated successfully.", true);
+    } catch (error) {
+        settingsMessage("settings-password-message", error.message);
+    } finally {
+        button.disabled = false;
+        button.textContent = "Update password";
+    }
+}
+
+async function submitRestaurantSettings(event) {
+    event.preventDefault();
+    const button = document.getElementById("settings-restaurant-submit");
+    const body = {
+        restaurantName: document.getElementById("settings-restaurant-name").value.trim(),
+        phone: document.getElementById("settings-restaurant-phone").value.trim(),
+        email: document.getElementById("settings-restaurant-email").value.trim(),
+        website: document.getElementById("settings-restaurant-website").value.trim(),
+        registrationNumber: document.getElementById("settings-registration-number").value.trim(),
+        address: document.getElementById("settings-restaurant-address").value.trim()
+    };
+    button.disabled = true;
+    button.textContent = "Saving...";
+    settingsMessage("settings-restaurant-message", "");
+    try {
+        const result = await apiRequest(API.settingsRestaurant, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+        settingsData.restaurant = result.restaurant;
+        settingsMessage("settings-restaurant-message", result.message || "Restaurant information saved.", true);
+    } catch (error) {
+        settingsMessage("settings-restaurant-message", error.message);
+    } finally {
+        button.disabled = false;
+        button.textContent = "Save restaurant information";
+    }
+}
+
+async function submitSystemPreferences(event) {
+    event.preventDefault();
+    const button = document.getElementById("settings-preferences-submit");
+    const body = {
+        dateFormat: document.getElementById("settings-date-format").value,
+        quotationPrefix: document.getElementById("settings-quotation-prefix").value.trim(),
+        invoicePrefix: document.getElementById("settings-invoice-prefix").value.trim()
+    };
+    button.disabled = true;
+    button.textContent = "Saving...";
+    settingsMessage("settings-preferences-message", "");
+    try {
+        const result = await apiRequest(API.settingsPreferences, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+        settingsData.preferences = result.preferences;
+        settingsMessage("settings-preferences-message", result.message || "Preferences saved.", true);
+    } catch (error) {
+        settingsMessage("settings-preferences-message", error.message);
+    } finally {
+        button.disabled = false;
+        button.textContent = "Save preferences";
+    }
+}
 
 // ==========================================
 // OTHER DASHBOARD MODULES
