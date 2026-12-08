@@ -19,7 +19,9 @@ const API = {
     inventory: "/api/admin/inventory",
     inventoryItems: "/api/admin/inventory/items",
     inventorySuppliers: "/api/admin/inventory/suppliers",
-    inventoryMovements: "/api/admin/inventory/movements"
+    inventoryMovements: "/api/admin/inventory/movements",
+    aiGenerate: "/api/admin/ai/generate",
+    aiPdf: "/api/admin/ai/pdf"
 };
 
 const pageNames = {
@@ -65,6 +67,9 @@ let financePeriod = "month";
 let analyticsPeriod = "month";
 let inventoryFilter = "all";
 let inventoryData = null;
+let aiTool = "quotation";
+let aiCurrentDocument = null;
+let aiRequestId = 0;
 
 let currentPaymentOrders = [];
 
@@ -350,6 +355,11 @@ function navigateTo(page) {
 
     if (page === "reports") {
         loadReports();
+        return;
+    }
+
+    if (page === "ai") {
+        loadAIAssistant();
         return;
     }
 
@@ -2996,6 +3006,457 @@ function loadReports() {
 
 
 // ==========================================
+// URBAN BITES AI ASSISTANT
+// Cloudflare Workers AI + secure owner-only API
+// ==========================================
+
+const AI_TOOL_LABELS = {
+    quotation: "Quotation",
+    invoice: "Invoice",
+    letter: "Business Letter",
+    report: "Business Report",
+    pdf: "PDF Reader"
+};
+
+function loadAIAssistant() {
+    renderAIAssistant();
+}
+
+function aiField(id, label, options = {}) {
+    const type = options.type || "text";
+    const value = options.value || "";
+    const placeholder = options.placeholder || "";
+    const required = options.required ? "required" : "";
+    const maxLength = options.maxLength || 180;
+    const rows = options.rows || 0;
+    const labelHtml = `<label class="ai-field-label" for="${id}">${escapeHTML(label)}</label>`;
+
+    if (rows) {
+        return `<div class="ai-field">${labelHtml}<textarea class="ai-input" id="${id}" rows="${rows}" maxlength="${maxLength}" placeholder="${escapeHTML(placeholder)}" ${required}>${escapeHTML(value)}</textarea></div>`;
+    }
+
+    return `<div class="ai-field">${labelHtml}<input class="ai-input" id="${id}" type="${type}" value="${escapeHTML(value)}" maxlength="${maxLength}" placeholder="${escapeHTML(placeholder)}" ${required}></div>`;
+}
+
+function aiCommercialFormHTML() {
+    const isQuote = aiTool === "quotation";
+    const title = isQuote ? "Create a quotation" : "Create an invoice";
+    const helper = isQuote
+        ? "Prepare a clear price quotation for a customer."
+        : "Prepare a professional customer invoice.";
+    const dateLabel = isQuote ? "Quotation valid until" : "Payment due date";
+
+    return `
+        <div class="ai-form-heading"><div><h3>${title}</h3><p>${helper}</p></div></div>
+        <form id="ai-document-form" class="ai-form">
+            <div class="ai-section-label">Restaurant details</div>
+            <div class="ai-form-grid">
+                ${aiField("ai-business-name", "Business name", { value: "Urban Bites", required: true, maxLength: 100 })}
+                ${aiField("ai-business-phone", "Business phone", { placeholder: "Optional contact number", maxLength: 40 })}
+                ${aiField("ai-business-email", "Business email", { type: "email", placeholder: "Optional email address", maxLength: 254 })}
+                ${aiField("ai-business-address", "Business address", { placeholder: "Restaurant address", maxLength: 250 })}
+            </div>
+
+            <div class="ai-section-label">Customer details</div>
+            <div class="ai-form-grid">
+                ${aiField("ai-customer-name", "Customer / company name", { required: true, maxLength: 120 })}
+                ${aiField("ai-customer-contact", "Customer contact", { placeholder: "Phone or email (optional)", maxLength: 160 })}
+                ${aiField("ai-customer-address", "Customer address", { placeholder: "Optional billing address", maxLength: 250 })}
+                ${aiField("ai-document-date", "Document date", { type: "date", value: todayMY(), required: true })}
+                ${aiField("ai-valid-date", dateLabel, { type: "date" })}
+                ${aiField("ai-reference", "Reference / PO number", { placeholder: "Optional reference", maxLength: 80 })}
+            </div>
+
+            <div class="ai-section-label">Items and pricing</div>
+            <div class="ai-field">
+                <label class="ai-field-label" for="ai-items">Enter one item per line</label>
+                <textarea class="ai-input ai-items-input" id="ai-items" rows="5" required placeholder="Example format:\nChicken Chop | 2 | 18.00\nFresh Juice | 3 | 6.50\n\nFormat: Item name | Quantity | Unit price in RM"></textarea>
+                <p class="ai-help">Use the format: item name | quantity | unit price (RM). The system calculates totals automatically. No tax or discount is added.</p>
+            </div>
+
+            <div class="ai-field">
+                <label class="ai-field-label" for="ai-instructions">Additional instructions / terms</label>
+                <textarea class="ai-input" id="ai-instructions" rows="3" maxlength="1800" placeholder="Example: Mention that the quotation is valid for 14 days. Payment by bank transfer."></textarea>
+            </div>
+
+            <div id="ai-form-message" class="form-message" role="alert"></div>
+            <button class="button button-primary ai-submit" id="ai-generate-button" type="submit">✦ Generate ${isQuote ? "quotation" : "invoice"}</button>
+        </form>
+    `;
+}
+
+function aiWritingFormHTML() {
+    const isLetter = aiTool === "letter";
+    return `
+        <div class="ai-form-heading"><div><h3>${isLetter ? "Write a business letter" : "Prepare a business report"}</h3><p>${isLetter ? "Draft a professional letter for a customer, supplier or business contact." : "Turn your notes into a structured business report."}</p></div></div>
+        <form id="ai-document-form" class="ai-form">
+            <div class="ai-form-grid">
+                ${aiField("ai-document-title", isLetter ? "Subject / letter title" : "Report title", { required: true, maxLength: 160, placeholder: isLetter ? "Example: Supplier payment follow-up" : "Example: Monthly restaurant operations report" })}
+                ${aiField("ai-recipient", isLetter ? "Recipient name / company" : "Prepared for (optional)", { maxLength: 160, placeholder: "Name or company" })}
+                <div class="ai-field">
+                    <label class="ai-field-label" for="ai-tone">Writing tone</label>
+                    <select class="ai-input" id="ai-tone">
+                        <option value="professional">Professional</option>
+                        <option value="formal">Formal</option>
+                        <option value="friendly">Friendly and polite</option>
+                        <option value="concise">Short and direct</option>
+                    </select>
+                </div>
+                <div class="ai-field">
+                    <label class="ai-field-label" for="ai-language">Language</label>
+                    <select class="ai-input" id="ai-language">
+                        <option value="English">English</option>
+                        <option value="Bahasa Melayu">Bahasa Melayu</option>
+                    </select>
+                </div>
+            </div>
+            <div class="ai-field">
+                <label class="ai-field-label" for="ai-brief">Information and points to include</label>
+                <textarea class="ai-input" id="ai-brief" rows="9" maxlength="6000" required placeholder="Write your main points here. Include relevant dates, figures, names and background. The AI will organise them into a professional document."></textarea>
+            </div>
+            <div id="ai-form-message" class="form-message" role="alert"></div>
+            <button class="button button-primary ai-submit" id="ai-generate-button" type="submit">✦ Generate ${isLetter ? "letter" : "report"}</button>
+        </form>
+    `;
+}
+
+function aiPdfFormHTML() {
+    return `
+        <div class="ai-form-heading"><div><h3>Read and summarise a PDF</h3><p>Upload a PDF document and let the assistant extract its contents and prepare a useful summary.</p></div></div>
+        <form id="ai-pdf-form" class="ai-form">
+            <div class="ai-upload-box">
+                <div class="ai-upload-symbol">⇧</div>
+                <strong>Select a PDF document</strong>
+                <p>PDF only · Maximum file size 8 MB</p>
+                <input id="ai-pdf-file" type="file" accept="application/pdf,.pdf" required>
+            </div>
+            <div class="ai-field">
+                <label class="ai-field-label" for="ai-pdf-focus">What should the AI focus on? (optional)</label>
+                <textarea class="ai-input" id="ai-pdf-focus" rows="3" maxlength="1000" placeholder="Example: Summarise the payment terms, important dates and actions required."></textarea>
+            </div>
+            <div id="ai-pdf-message" class="form-message" role="alert"></div>
+            <button class="button button-primary ai-submit" id="ai-pdf-button" type="submit">✦ Read and summarise PDF</button>
+        </form>
+    `;
+}
+
+function renderAIAssistant() {
+    if (currentPage !== "ai") return;
+
+    const tools = [
+        ["quotation", "Quotation", "▤", "Price proposal"],
+        ["invoice", "Invoice", "▧", "Customer billing"],
+        ["letter", "Business Letter", "✉", "Formal writing"],
+        ["report", "Business Report", "▥", "Structured reports"],
+        ["pdf", "PDF Reader", "PDF", "Read documents"]
+    ];
+
+    pageContent.innerHTML = `
+        <div class="ai-hero">
+            <div class="ai-hero-mark">✦</div>
+            <div><p class="eyebrow">URBAN BITES INTELLIGENCE</p><h2>AI Assistant</h2><p>Your administrative and document assistant, powered by Cloudflare Workers AI.</p></div>
+        </div>
+        <div class="ai-tool-grid">
+            ${tools.map(([key, label, icon, description]) => `
+                <button type="button" class="ai-tool-card ${aiTool === key ? "active" : ""}" data-ai-tool="${key}">
+                    <span class="ai-tool-icon">${escapeHTML(icon)}</span>
+                    <strong>${escapeHTML(label)}</strong>
+                    <small>${escapeHTML(description)}</small>
+                </button>
+            `).join("")}
+        </div>
+        <div class="ai-workspace">
+            <section class="panel ai-builder-panel">
+                ${aiTool === "quotation" || aiTool === "invoice" ? aiCommercialFormHTML() : aiTool === "letter" || aiTool === "report" ? aiWritingFormHTML() : aiPdfFormHTML()}
+            </section>
+            <section class="panel ai-result-panel" id="ai-result-panel">
+                <div class="ai-empty-result"><div class="ai-empty-icon">✦</div><h3>Your document will appear here</h3><p>Choose a tool, enter your information and generate a draft. You can review it before printing or saving it as PDF.</p></div>
+            </section>
+        </div>
+        <div class="ai-disclaimer">AI-generated drafts may contain errors. Review all names, dates, terms and details before sending documents to customers. Financial totals in quotations and invoices are calculated by the website, not by AI.</div>
+    `;
+
+    pageContent.querySelectorAll("[data-ai-tool]").forEach(button => {
+        button.addEventListener("click", () => {
+            aiRequestId += 1; // Ignore any older response from the previous tool.
+            aiTool = button.dataset.aiTool;
+            aiCurrentDocument = null;
+            renderAIAssistant();
+        });
+    });
+
+    const documentForm = document.getElementById("ai-document-form");
+    if (documentForm) documentForm.addEventListener("submit", submitAIGeneration);
+
+    const pdfForm = document.getElementById("ai-pdf-form");
+    if (pdfForm) pdfForm.addEventListener("submit", submitAIPdf);
+}
+
+function aiParseItems(rawText) {
+    const lines = String(rawText || "").split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!lines.length || lines.length > 30) {
+        throw new Error("Enter between 1 and 30 line items.");
+    }
+
+    const items = lines.map((line, index) => {
+        const parts = line.split("|").map(part => part.trim());
+        if (parts.length !== 3) {
+            throw new Error(`Line ${index + 1}: use Item name | Quantity | Unit price in RM.`);
+        }
+        const name = parts[0];
+        const quantity = Number(parts[1]);
+        const unitPriceSen = parseRMToSen(parts[2]);
+
+        if (!name || name.length > 120) throw new Error(`Line ${index + 1}: enter an item name up to 120 characters.`);
+        if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) throw new Error(`Line ${index + 1}: quantity must be a whole number from 1 to 10,000.`);
+        if (unitPriceSen === null) throw new Error(`Line ${index + 1}: enter a valid unit price in RM.`);
+
+        const subtotalSen = quantity * unitPriceSen;
+        if (!Number.isSafeInteger(subtotalSen)) throw new Error(`Line ${index + 1}: subtotal is too large.`);
+        return { name, quantity, unitPriceSen, subtotalSen };
+    });
+
+    const totalSen = items.reduce((sum, item) => sum + item.subtotalSen, 0);
+    if (!Number.isSafeInteger(totalSen)) throw new Error("The total amount is too large.");
+    return { items, totalSen };
+}
+
+function aiGetValue(id) {
+    return (document.getElementById(id)?.value || "").trim();
+}
+
+async function submitAIGeneration(event) {
+    event.preventDefault();
+    const button = document.getElementById("ai-generate-button");
+    const message = document.getElementById("ai-form-message");
+    const requestId = ++aiRequestId;
+    let details = {};
+    let items = [];
+    let totalSen = 0;
+
+    try {
+        if (aiTool === "quotation" || aiTool === "invoice") {
+            details = {
+                businessName: aiGetValue("ai-business-name"),
+                businessPhone: aiGetValue("ai-business-phone"),
+                businessEmail: aiGetValue("ai-business-email"),
+                businessAddress: aiGetValue("ai-business-address"),
+                customerName: aiGetValue("ai-customer-name"),
+                customerContact: aiGetValue("ai-customer-contact"),
+                customerAddress: aiGetValue("ai-customer-address"),
+                documentDate: aiGetValue("ai-document-date"),
+                referenceDate: aiGetValue("ai-valid-date"),
+                reference: aiGetValue("ai-reference"),
+                instructions: aiGetValue("ai-instructions")
+            };
+            if (!details.businessName || !details.customerName || !details.documentDate) {
+                throw new Error("Complete the business name, customer name and document date.");
+            }
+            const parsed = aiParseItems(aiGetValue("ai-items"));
+            items = parsed.items;
+            totalSen = parsed.totalSen;
+        } else {
+            details = {
+                title: aiGetValue("ai-document-title"),
+                recipient: aiGetValue("ai-recipient"),
+                tone: aiGetValue("ai-tone"),
+                language: aiGetValue("ai-language"),
+                brief: aiGetValue("ai-brief")
+            };
+            if (!details.title || !details.brief) throw new Error("Enter a document title and the information to include.");
+        }
+    } catch (error) {
+        showMessage(message, error.message);
+        return;
+    }
+
+    button.disabled = true;
+    button.textContent = "Generating draft...";
+    showMessage(message, "The AI is preparing your document. Please keep this page open.");
+
+    try {
+        const result = await apiRequest(API.aiGenerate, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                documentType: aiTool,
+                details,
+                items: items.map(item => ({ name: item.name, quantity: item.quantity, unitPrice: formatRM(item.unitPriceSen), subtotal: formatRM(item.subtotalSen) })),
+                total: totalSen ? formatRM(totalSen) : ""
+            })
+        });
+
+        if (!result.success || !result.content) throw new Error(result.message || "The AI could not generate the document.");
+        if (requestId !== aiRequestId || currentPage !== "ai") return;
+
+        const documentNumber = `UB-${aiTool === "quotation" ? "Q" : aiTool === "invoice" ? "INV" : aiTool.toUpperCase()}-${todayMY().replace(/-/g, "")}-${String(Date.now()).slice(-4)}`;
+        aiCurrentDocument = {
+            type: aiTool,
+            number: documentNumber,
+            details,
+            items,
+            totalSen,
+            content: result.content,
+            createdAt: new Date().toLocaleString("en-MY", { timeZone: "Asia/Kuala_Lumpur" }),
+            fileName: `UrbanBites_${aiTool}_${documentNumber}`
+        };
+        renderAIDocumentPreview(aiCurrentDocument);
+        showMessage(message, "Draft generated. Review it on the right before printing or saving as PDF.");
+
+    } catch (error) {
+        if (requestId === aiRequestId && currentPage === "ai") showMessage(message, error.message);
+    } finally {
+        if (requestId === aiRequestId && currentPage === "ai") {
+            button.disabled = false;
+            button.textContent = `✦ Generate ${AI_TOOL_LABELS[aiTool].toLowerCase()}`;
+        }
+    }
+}
+
+function aiDocumentPreviewHTML(doc) {
+    const d = doc.details;
+    const isCommercial = doc.type === "quotation" || doc.type === "invoice";
+    const title = AI_TOOL_LABELS[doc.type] || "Business Document";
+    let commercialDetails = "";
+
+    if (isCommercial) {
+        const itemRows = doc.items.map(item => `
+            <tr><td>${escapeHTML(item.name)}</td><td class="ai-right">${item.quantity}</td><td class="ai-right">${escapeHTML(formatRM(item.unitPriceSen))}</td><td class="ai-right">${escapeHTML(formatRM(item.subtotalSen))}</td></tr>
+        `).join("");
+        commercialDetails = `
+            <div class="ai-doc-parties">
+                <div><small>FROM</small><strong>${escapeHTML(d.businessName)}</strong><span>${escapeHTML(d.businessAddress || "")}</span><span>${escapeHTML(d.businessPhone || "")}</span><span>${escapeHTML(d.businessEmail || "")}</span></div>
+                <div><small>BILL TO</small><strong>${escapeHTML(d.customerName)}</strong><span>${escapeHTML(d.customerAddress || "")}</span><span>${escapeHTML(d.customerContact || "")}</span></div>
+            </div>
+            <div class="ai-doc-meta"><span><b>${doc.type === "quotation" ? "Quotation date" : "Invoice date"}:</b> ${escapeHTML(d.documentDate || "—")}</span><span><b>${doc.type === "quotation" ? "Valid until" : "Due date"}:</b> ${escapeHTML(d.referenceDate || "Not specified")}</span><span><b>Reference:</b> ${escapeHTML(d.reference || "—")}</span></div>
+            <div class="table-wrap"><table class="ai-doc-table"><thead><tr><th>Description</th><th class="ai-right">Qty</th><th class="ai-right">Unit price</th><th class="ai-right">Amount</th></tr></thead><tbody>${itemRows}</tbody></table></div>
+            <div class="ai-total"><span>Total (RM)</span><strong>${escapeHTML(formatRM(doc.totalSen))}</strong></div>
+        `;
+    } else {
+        commercialDetails = `<div class="ai-doc-meta"><span><b>To:</b> ${escapeHTML(d.recipient || "—")}</span><span><b>Date:</b> ${escapeHTML(todayMY())}</span></div><h3 class="ai-doc-subject">${escapeHTML(d.title || title)}</h3>`;
+    }
+
+    return `
+        <div class="ai-preview-toolbar"><div><strong>Document preview</strong><small>${escapeHTML(doc.number)}</small></div><button type="button" class="button button-primary" id="ai-print-document">Print / Save PDF</button></div>
+        <article class="ai-document-paper">
+            <div class="ai-doc-brand">URBAN BITES</div>
+            <h2>${escapeHTML(title)}</h2>
+            <p class="ai-doc-number">${escapeHTML(doc.number)}</p>
+            ${commercialDetails}
+            <div class="ai-doc-body">${escapeHTML(doc.content).replace(/\r?\n/g, "<br>")}</div>
+            <div class="ai-doc-footer">Prepared using Urban Bites AI Assistant · ${escapeHTML(doc.createdAt)}</div>
+        </article>
+    `;
+}
+
+function renderAIDocumentPreview(doc) {
+    const panel = document.getElementById("ai-result-panel");
+    if (!panel || currentPage !== "ai") return;
+    panel.innerHTML = aiDocumentPreviewHTML(doc);
+    document.getElementById("ai-print-document").addEventListener("click", () => printAIDocument(doc));
+}
+
+function aiPrintHTML(doc) {
+    const d = doc.details;
+    const isCommercial = doc.type === "quotation" || doc.type === "invoice";
+    const title = AI_TOOL_LABELS[doc.type] || "Business Document";
+    const itemsHTML = isCommercial ? `
+        <div class="parties"><div><b>FROM</b><br>${escapeHTML(d.businessName)}<br>${escapeHTML(d.businessAddress || "")}<br>${escapeHTML(d.businessPhone || "")}<br>${escapeHTML(d.businessEmail || "")}</div>
+        <div><b>BILL TO</b><br>${escapeHTML(d.customerName)}<br>${escapeHTML(d.customerAddress || "")}<br>${escapeHTML(d.customerContact || "")}</div></div>
+        <p><b>Date:</b> ${escapeHTML(d.documentDate || "—")} &nbsp; <b>${doc.type === "quotation" ? "Valid until" : "Due date"}:</b> ${escapeHTML(d.referenceDate || "Not specified")} &nbsp; <b>Reference:</b> ${escapeHTML(d.reference || "—")}</p>
+        <table><thead><tr><th>Description</th><th>Qty</th><th>Unit price</th><th>Amount</th></tr></thead><tbody>${doc.items.map(item => `<tr><td>${escapeHTML(item.name)}</td><td>${item.quantity}</td><td>${escapeHTML(formatRM(item.unitPriceSen))}</td><td>${escapeHTML(formatRM(item.subtotalSen))}</td></tr>`).join("")}</tbody></table>
+        <h2 class="total">Total: ${escapeHTML(formatRM(doc.totalSen))}</h2>
+    ` : `<p><b>To:</b> ${escapeHTML(d.recipient || "—")} &nbsp; <b>Date:</b> ${escapeHTML(todayMY())}</p><h2>${escapeHTML(d.title || title)}</h2>`;
+
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${escapeHTML(doc.fileName)}</title><style>
+      @page{margin:16mm}body{font:12px/1.55 Arial,sans-serif;color:#1c2b39;margin:0}.brand{font-weight:800;letter-spacing:.14em;color:#172f46;font-size:12px}h1{font-size:24px;margin:8px 0 2px}h2{font-size:16px}.number{color:#718096;font-size:10px}.parties{display:grid;grid-template-columns:1fr 1fr;gap:25px;margin:24px 0}.parties b{font-size:10px;letter-spacing:.08em;color:#718096}.parties div{line-height:1.7}table{width:100%;border-collapse:collapse;margin-top:20px}th{background:#172f46;color:white;text-align:left;padding:8px;font-size:10px}td{border-bottom:1px solid #e5eaf0;padding:9px 8px}.total{text-align:right;margin-top:18px}.body{margin-top:25px;white-space:pre-wrap;line-height:1.7}.footer{margin-top:45px;padding-top:10px;border-top:1px solid #e5eaf0;color:#84919e;font-size:9px}@media print{tr{break-inside:avoid}}
+    </style></head><body><div class="brand">URBAN BITES</div><h1>${escapeHTML(title)}</h1><p class="number">${escapeHTML(doc.number)}</p>${itemsHTML}<div class="body">${escapeHTML(doc.content)}</div><div class="footer">Prepared using Urban Bites AI Assistant · ${escapeHTML(doc.createdAt)}</div></body></html>`;
+}
+
+function printAIDocument(doc) {
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+        alert("Please allow pop-ups for this website, then try again.");
+        return;
+    }
+    printWindow.document.write(aiPrintHTML(doc));
+    printWindow.document.close();
+    printWindow.focus();
+    setTimeout(() => printWindow.print(), 400);
+}
+
+async function submitAIPdf(event) {
+    event.preventDefault();
+    const fileInput = document.getElementById("ai-pdf-file");
+    const button = document.getElementById("ai-pdf-button");
+    const message = document.getElementById("ai-pdf-message");
+    const file = fileInput.files && fileInput.files[0];
+    const requestId = ++aiRequestId;
+
+    if (!file) {
+        showMessage(message, "Choose a PDF file first.");
+        return;
+    }
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+        showMessage(message, "Only PDF documents are supported.");
+        return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+        showMessage(message, "The PDF is too large. Maximum size is 8 MB.");
+        return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file, file.name);
+    formData.append("focus", aiGetValue("ai-pdf-focus"));
+
+    button.disabled = true;
+    button.textContent = "Reading PDF...";
+    showMessage(message, "Uploading and extracting the PDF. Larger documents may take longer.");
+
+    try {
+        const result = await apiRequest(API.aiPdf, { method: "POST", body: formData });
+        if (!result.success || !result.summary) throw new Error(result.message || "The PDF could not be summarised.");
+        if (requestId !== aiRequestId || currentPage !== "ai") return;
+
+        const doc = {
+            type: "pdf",
+            number: file.name,
+            title: file.name,
+            content: result.summary,
+            extractedText: result.extractedText || "",
+            createdAt: new Date().toLocaleString("en-MY", { timeZone: "Asia/Kuala_Lumpur" }),
+            fileName: `UrbanBites_PDF_Summary_${file.name.replace(/[^a-z0-9_-]/gi, "_")}`
+        };
+        aiCurrentDocument = doc;
+        renderAIPdfPreview(doc, Boolean(result.truncated));
+        showMessage(message, "PDF summarised successfully. Review the summary before using it.");
+    } catch (error) {
+        if (requestId === aiRequestId && currentPage === "ai") showMessage(message, error.message);
+    } finally {
+        if (requestId === aiRequestId && currentPage === "ai") {
+            button.disabled = false;
+            button.textContent = "✦ Read and summarise PDF";
+        }
+    }
+}
+
+function renderAIPdfPreview(doc, truncated) {
+    const panel = document.getElementById("ai-result-panel");
+    if (!panel || currentPage !== "ai") return;
+    panel.innerHTML = `
+        <div class="ai-preview-toolbar"><div><strong>PDF summary</strong><small>${escapeHTML(doc.title)}</small></div><button type="button" class="button button-primary" id="ai-print-pdf-summary">Print / Save PDF</button></div>
+        <article class="ai-document-paper"><div class="ai-doc-brand">URBAN BITES · AI DOCUMENT REVIEW</div><h2>PDF Summary</h2><p class="ai-doc-number">Source: ${escapeHTML(doc.title)}</p><div class="ai-doc-body">${escapeHTML(doc.content).replace(/\r?\n/g, "<br>")}</div>${truncated ? `<p class="ai-help">Note: Only an excerpt of the extracted PDF text is shown here.</p>` : ""}<details class="ai-extracted-details"><summary>View extracted text excerpt</summary><pre>${escapeHTML(doc.extractedText)}</pre></details><div class="ai-doc-footer">AI summaries can omit details. Check the original PDF before making decisions.</div></article>
+    `;
+    document.getElementById("ai-print-pdf-summary").addEventListener("click", () => {
+        const printDoc = { ...doc, type: "pdf", details: { title: doc.title }, content: doc.content };
+        printAIDocument(printDoc);
+    });
+}
+
+
+
+// ==========================================
 // OTHER DASHBOARD MODULES
 // ==========================================
 
@@ -3038,17 +3499,6 @@ function renderComingSoon(page) {
             ]
         },
 
-        ai: {
-            title: "Urban Bites AI Assistant",
-            icon: "✦",
-            text: "Your future administrative and document assistant.",
-            list: [
-                "Generate professional quotations",
-                "Create customer invoices",
-                "Read and summarise PDF documents",
-                "Prepare business letters and reports"
-            ]
-        },
 
         settings: {
             title: "Restaurant Settings",
