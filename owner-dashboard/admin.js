@@ -1,7 +1,7 @@
 
 // ==========================================
 // URBAN BITES - OWNER DASHBOARD
-// DASHBOARD + ORDERS + PAYMENTS + FINANCE
+// DASHBOARD + ORDERS + PAYMENTS + FINANCE + INVENTORY
 // ==========================================
 
 "use strict";
@@ -15,7 +15,11 @@ const API = {
     payments: "/api/admin/payments",
     finance: "/api/admin/finance",
     expenses: "/api/admin/finance/expenses",
-    analytics: "/api/admin/analytics"
+    analytics: "/api/admin/analytics",
+    inventory: "/api/admin/inventory",
+    inventoryItems: "/api/admin/inventory/items",
+    inventorySuppliers: "/api/admin/inventory/suppliers",
+    inventoryMovements: "/api/admin/inventory/movements"
 };
 
 const pageNames = {
@@ -59,6 +63,8 @@ let paymentStatusFilter = "all";
 let paymentMethodFilter = "all";
 let financePeriod = "month";
 let analyticsPeriod = "month";
+let inventoryFilter = "all";
+let inventoryData = null;
 
 let currentPaymentOrders = [];
 
@@ -334,6 +340,11 @@ function navigateTo(page) {
 
     if (page === "analytics") {
         loadAnalytics();
+        return;
+    }
+
+    if (page === "inventory") {
+        loadInventory();
         return;
     }
 
@@ -1829,6 +1840,540 @@ function renderAnalytics(data) {
 
     document.getElementById("refresh-analytics")
         .addEventListener("click", loadAnalytics);
+}
+
+
+// ==========================================
+// INVENTORY MANAGEMENT
+// ==========================================
+
+const INVENTORY_TYPES = {
+    stock_in: "Stock in",
+    stock_out: "Stock out",
+    adjustment: "Adjustment"
+};
+
+const FIELD_STYLE =
+    "width:100%;min-height:44px;padding:10px;border:1px solid #d9e1e9;border-radius:9px;background:white";
+
+function formatQty(value) {
+    return Number(value || 0).toLocaleString("en-MY", {
+        maximumFractionDigits: 3
+    });
+}
+
+// Like parseRMToSen, but blank = 0 and "0" is allowed. Returns null if invalid.
+function parseCostToSen(value) {
+    const text = String(value).trim();
+
+    if (text === "") return 0;
+    if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+
+    const parts = text.split(".");
+    const result = Number(parts[0]) * 100 + Number((parts[1] || "").padEnd(2, "0"));
+
+    return Number.isSafeInteger(result) ? result : null;
+}
+
+function inventoryStatus(item) {
+    if (item.quantity <= 0) {
+        return { label: "Out of stock", cls: "", style: "background:#fdecea;color:#b42318" };
+    }
+    if (item.quantity <= item.reorder_level) {
+        return { label: "Low stock", cls: "pending", style: "" };
+    }
+    return { label: "In stock", cls: "paid", style: "" };
+}
+
+async function loadInventory() {
+    pageContent.innerHTML = `
+        <div class="loading-state">Loading inventory...</div>
+    `;
+
+    try {
+        const result = await apiRequest(API.inventory);
+
+        if (!result.success) {
+            throw new Error("Unable to load inventory.");
+        }
+
+        inventoryData = result.data;
+        renderInventory(inventoryData);
+
+    } catch (error) {
+        if (currentPage !== "inventory") return;
+
+        pageContent.innerHTML = `
+            <div class="error-state">${escapeHTML(error.message)}</div>
+        `;
+    }
+}
+
+function renderInventoryRows() {
+    const body = document.getElementById("inventory-rows");
+    if (!body || !inventoryData) return;
+
+    const items = inventoryData.items.filter(item => {
+        const label = inventoryStatus(item).label;
+        return inventoryFilter === "all" ||
+            (inventoryFilter === "low" && label === "Low stock") ||
+            (inventoryFilter === "out" && label === "Out of stock");
+    });
+
+    body.innerHTML = items.length
+        ? items.map(item => {
+            const status = inventoryStatus(item);
+            return `
+                <tr>
+                    <td><strong>${escapeHTML(item.name)}</strong></td>
+                    <td>${escapeHTML(item.category)}</td>
+                    <td>${formatQty(item.quantity)} ${escapeHTML(item.unit)}</td>
+                    <td>${formatQty(item.reorder_level)} ${escapeHTML(item.unit)}</td>
+                    <td>${formatRM(item.cost_per_unit_sen)}</td>
+                    <td>${formatRM(Math.round(item.quantity * item.cost_per_unit_sen))}</td>
+                    <td>${escapeHTML(item.supplier_name || "—")}</td>
+                    <td><span class="status ${status.cls}" style="${status.style}">${status.label}</span></td>
+                </tr>
+            `;
+        }).join("")
+        : `<tr><td colspan="8" class="empty-state">No ingredients to show.</td></tr>`;
+}
+
+function renderInventory(data) {
+    if (currentPage !== "inventory") return;
+
+    const summary = data.summary || {};
+    const items = data.items || [];
+    const suppliers = data.suppliers || [];
+    const movements = data.movements || [];
+
+    const attention = (summary.lowStockCount || 0) + (summary.outOfStockCount || 0);
+
+    const itemOptions = items.map(item => `
+        <option value="${item.id}">
+            ${escapeHTML(item.name)} (${formatQty(item.quantity)} ${escapeHTML(item.unit)} in stock)
+        </option>
+    `).join("");
+
+    const supplierOptions = suppliers.map(supplier => `
+        <option value="${supplier.id}">${escapeHTML(supplier.name)}</option>
+    `).join("");
+
+    const movementRows = movements.length
+        ? movements.map(movement => `
+            <tr>
+                <td>${formatDate(movement.created_at)}</td>
+                <td><strong>${escapeHTML(movement.item_name)}</strong></td>
+                <td>
+                    <span class="status ${movement.movement_type === "stock_in" ? "paid" : movement.movement_type === "stock_out" ? "pending" : ""}">
+                        ${escapeHTML(INVENTORY_TYPES[movement.movement_type] || movement.movement_type)}
+                    </span>
+                </td>
+                <td>${formatQty(movement.quantity)} ${escapeHTML(movement.unit)}</td>
+                <td>${movement.cost_per_unit_sen === null ? "—" : formatRM(movement.cost_per_unit_sen)}</td>
+                <td>${escapeHTML(movement.reference || "—")}</td>
+                <td>${escapeHTML(movement.recorded_by_name || "—")}</td>
+            </tr>
+        `).join("")
+        : `<tr><td colspan="7" class="empty-state">No stock movements recorded yet.</td></tr>`;
+
+    const supplierRows = suppliers.length
+        ? suppliers.map(supplier => `
+            <tr>
+                <td><strong>${escapeHTML(supplier.name)}</strong></td>
+                <td>${escapeHTML(supplier.contact_person || "—")}</td>
+                <td>${escapeHTML(supplier.phone || "—")}</td>
+                <td>${escapeHTML(supplier.email || "—")}</td>
+                <td>${escapeHTML(supplier.address || "—")}</td>
+            </tr>
+        `).join("")
+        : `<tr><td colspan="5" class="empty-state">No suppliers added yet.</td></tr>`;
+
+    const summaryStyle = "cursor:pointer;font-weight:700;font-size:13px";
+
+    pageContent.innerHTML = `
+        <div class="page-intro">
+            <div>
+                <h2>Inventory Management</h2>
+                <p>Track ingredients, stock levels and suppliers.</p>
+            </div>
+            <button class="button button-quiet" id="refresh-inventory" type="button">Refresh</button>
+        </div>
+
+        <section class="metric-grid">
+            <article class="metric-card">
+                <div class="metric-top"><span>Ingredients</span><span class="metric-symbol">▣</span></div>
+                <div class="metric-value">${summary.itemCount || 0}</div>
+                <div class="metric-note">Active ingredients</div>
+            </article>
+            <article class="metric-card">
+                <div class="metric-top"><span>Low stock</span><span class="metric-symbol">!</span></div>
+                <div class="metric-value">${summary.lowStockCount || 0}</div>
+                <div class="metric-note">At or below reorder level</div>
+            </article>
+            <article class="metric-card">
+                <div class="metric-top"><span>Out of stock</span><span class="metric-symbol">×</span></div>
+                <div class="metric-value">${summary.outOfStockCount || 0}</div>
+                <div class="metric-note">Needs restocking</div>
+            </article>
+            <article class="metric-card">
+                <div class="metric-top"><span>Stock value</span><span class="metric-symbol">RM</span></div>
+                <div class="metric-value">${formatRM(summary.stockValueSen)}</div>
+                <div class="metric-note">Quantity × cost per unit</div>
+            </article>
+        </section>
+
+        ${attention ? `
+            <div class="finance-note">
+                Attention: ${summary.outOfStockCount || 0} ingredient(s) out of stock
+                and ${summary.lowStockCount || 0} running low.
+            </div>
+        ` : ""}
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Ingredient Stock</h3>
+                <select id="inventory-filter" style="min-height:34px;padding:6px 10px;border:1px solid #d9e1e9;border-radius:8px;background:white">
+                    <option value="all">All ingredients</option>
+                    <option value="low">Low stock only</option>
+                    <option value="out">Out of stock only</option>
+                </select>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Ingredient</th><th>Category</th><th>In stock</th>
+                            <th>Reorder level</th><th>Cost / unit</th><th>Value</th>
+                            <th>Supplier</th><th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="inventory-rows"></tbody>
+                </table>
+            </div>
+        </article>
+
+        <details class="panel" style="margin-top:16px" open>
+            <summary style="${summaryStyle}">Record Stock Movement</summary>
+            <form id="movement-form" class="form-stack">
+                <label for="movement-item">Ingredient</label>
+                <select id="movement-item" required style="${FIELD_STYLE}">
+                    <option value="">${items.length ? "Select ingredient" : "Add an ingredient first"}</option>
+                    ${itemOptions}
+                </select>
+
+                <label for="movement-type">Movement type</label>
+                <select id="movement-type" style="${FIELD_STYLE}">
+                    <option value="stock_in">Stock in (received new stock)</option>
+                    <option value="stock_out">Stock out (used, wasted or removed)</option>
+                    <option value="adjustment">Adjustment (stock count correction)</option>
+                </select>
+
+                <label for="movement-quantity">Quantity <span id="movement-unit"></span></label>
+                <input id="movement-quantity" type="number" min="0" step="any" placeholder="Example: 5" required>
+
+                <div id="movement-cost-wrap">
+                    <label for="movement-cost">Cost per unit in RM (optional)</label>
+                    <input id="movement-cost" type="number" min="0" step="0.01" placeholder="Example: 12.50">
+                </div>
+
+                <label for="movement-reference">Reference (optional)</label>
+                <input id="movement-reference" type="text" maxlength="100" placeholder="Invoice or delivery note number">
+
+                <label for="movement-notes">Notes (optional)</label>
+                <textarea id="movement-notes" rows="2" maxlength="500" style="${FIELD_STYLE};font:inherit;resize:vertical"></textarea>
+
+                <button class="button button-primary" id="movement-submit" type="submit">Save Stock Movement</button>
+                <p id="movement-message" class="form-message" role="alert"></p>
+            </form>
+        </details>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Recent Stock Movements</h3>
+                <span>Latest ${movements.length} records</span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Date</th><th>Ingredient</th><th>Type</th><th>Quantity</th>
+                            <th>Cost / unit</th><th>Reference</th><th>Recorded by</th>
+                        </tr>
+                    </thead>
+                    <tbody>${movementRows}</tbody>
+                </table>
+            </div>
+        </article>
+
+        <details class="panel" style="margin-top:16px">
+            <summary style="${summaryStyle}">Add New Ingredient</summary>
+            <form id="item-form" class="form-stack">
+                <label for="item-name">Ingredient name</label>
+                <input id="item-name" type="text" maxlength="120" placeholder="Example: Chicken breast" required>
+
+                <label for="item-category">Category</label>
+                <input id="item-category" type="text" maxlength="60" list="item-categories" placeholder="Example: Meat" required>
+                <datalist id="item-categories">
+                    <option value="Meat"><option value="Seafood"><option value="Vegetables">
+                    <option value="Dairy"><option value="Dry goods"><option value="Sauces &amp; condiments">
+                    <option value="Beverages"><option value="Packaging"><option value="Other">
+                </datalist>
+
+                <label for="item-unit">Measurement unit</label>
+                <input id="item-unit" type="text" maxlength="30" list="item-units" placeholder="Example: kg" required>
+                <datalist id="item-units">
+                    <option value="kg"><option value="g"><option value="L"><option value="ml">
+                    <option value="pcs"><option value="pack"><option value="bottle"><option value="can">
+                </datalist>
+
+                <label for="item-quantity">Opening stock</label>
+                <input id="item-quantity" type="number" min="0" step="any" value="0">
+
+                <label for="item-reorder">Low-stock level (alert when stock reaches this)</label>
+                <input id="item-reorder" type="number" min="0" step="any" value="0">
+
+                <label for="item-cost">Cost per unit in RM</label>
+                <input id="item-cost" type="number" min="0" step="0.01" placeholder="Example: 12.50">
+
+                <label for="item-supplier">Supplier (optional)</label>
+                <select id="item-supplier" style="${FIELD_STYLE}">
+                    <option value="">No supplier</option>
+                    ${supplierOptions}
+                </select>
+
+                <button class="button button-primary" id="item-submit" type="submit">Save Ingredient</button>
+                <p id="item-message" class="form-message" role="alert"></p>
+            </form>
+        </details>
+
+        <details class="panel" style="margin-top:16px">
+            <summary style="${summaryStyle}">Add New Supplier</summary>
+            <form id="supplier-form" class="form-stack">
+                <label for="supplier-name">Supplier name</label>
+                <input id="supplier-name" type="text" maxlength="120" required>
+
+                <label for="supplier-contact">Contact person (optional)</label>
+                <input id="supplier-contact" type="text" maxlength="120">
+
+                <label for="supplier-phone">Phone (optional)</label>
+                <input id="supplier-phone" type="tel" maxlength="40">
+
+                <label for="supplier-email">Email (optional)</label>
+                <input id="supplier-email" type="email" maxlength="254">
+
+                <label for="supplier-address">Address (optional)</label>
+                <input id="supplier-address" type="text" maxlength="300">
+
+                <label for="supplier-notes">Notes (optional)</label>
+                <input id="supplier-notes" type="text" maxlength="500">
+
+                <button class="button button-primary" id="supplier-submit" type="submit">Save Supplier</button>
+                <p id="supplier-message" class="form-message" role="alert"></p>
+            </form>
+        </details>
+
+        <article class="panel" style="margin-top:16px">
+            <div class="panel-header">
+                <h3>Suppliers</h3>
+                <span>${suppliers.length} active</span>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr><th>Name</th><th>Contact</th><th>Phone</th><th>Email</th><th>Address</th></tr>
+                    </thead>
+                    <tbody>${supplierRows}</tbody>
+                </table>
+            </div>
+        </article>
+    `;
+
+    // Ingredient table + filter
+    const filter = document.getElementById("inventory-filter");
+    filter.value = inventoryFilter;
+    filter.addEventListener("change", function() {
+        inventoryFilter = this.value;
+        renderInventoryRows();
+    });
+    renderInventoryRows();
+
+    document.getElementById("refresh-inventory")
+        .addEventListener("click", loadInventory);
+
+    // Movement form: show the unit, and only ask for cost on stock in
+    const itemSelect = document.getElementById("movement-item");
+    const typeSelect = document.getElementById("movement-type");
+
+    function updateMovementForm() {
+        const item = items.find(entry => String(entry.id) === itemSelect.value);
+        document.getElementById("movement-unit").textContent =
+            item ? "(" + item.unit + ")" : "";
+        document.getElementById("movement-cost-wrap").hidden =
+            typeSelect.value !== "stock_in";
+    }
+
+    itemSelect.addEventListener("change", updateMovementForm);
+    typeSelect.addEventListener("change", updateMovementForm);
+    updateMovementForm();
+
+    document.getElementById("movement-form")
+        .addEventListener("submit", submitInventoryMovement);
+    document.getElementById("item-form")
+        .addEventListener("submit", submitInventoryItem);
+    document.getElementById("supplier-form")
+        .addEventListener("submit", submitInventorySupplier);
+}
+
+// Sends one inventory form to the Worker, then reloads the page data.
+async function saveInventoryForm(url, body, prefix, buttonLabel) {
+    const button = document.getElementById(prefix + "-submit");
+    const message = document.getElementById(prefix + "-message");
+
+    button.disabled = true;
+    button.textContent = "Saving...";
+    showMessage(message, "");
+
+    try {
+        const result = await apiRequest(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body)
+        });
+
+        if (!result.success) {
+            throw new Error("Unable to save. Please try again.");
+        }
+
+        alert(result.message || "Saved successfully.");
+        await loadInventory();
+
+    } catch (error) {
+        showMessage(message, error.message);
+        button.disabled = false;
+        button.textContent = buttonLabel;
+    }
+}
+
+function submitInventoryMovement(event) {
+    event.preventDefault();
+
+    const message = document.getElementById("movement-message");
+    const itemId = Number(document.getElementById("movement-item").value);
+    const movementType = document.getElementById("movement-type").value;
+    const quantityText = document.getElementById("movement-quantity").value.trim();
+    const quantity = Number(quantityText);
+    const costText = document.getElementById("movement-cost").value;
+    const item = inventoryData.items.find(entry => entry.id === itemId);
+
+    if (!item) {
+        showMessage(message, "Select an ingredient.");
+        return;
+    }
+
+    if (
+        quantityText === "" || !Number.isFinite(quantity) || quantity < 0 ||
+        (movementType !== "adjustment" && quantity <= 0)
+    ) {
+        showMessage(message, "Enter a valid quantity.");
+        return;
+    }
+
+    let costPerUnitSen = null;
+
+    if (movementType === "stock_in" && costText.trim() !== "") {
+        costPerUnitSen = parseCostToSen(costText);
+
+        if (costPerUnitSen === null) {
+            showMessage(message, "Enter a valid cost in RM, such as 12.50.");
+            return;
+        }
+    }
+
+    if (movementType === "stock_out" && quantity > item.quantity) {
+        showMessage(
+            message,
+            `Not enough stock. Only ${formatQty(item.quantity)} ${item.unit} available.`
+        );
+        return;
+    }
+
+    if (!confirm(
+        `Record ${INVENTORY_TYPES[movementType].toLowerCase()} of ${formatQty(quantity)} ${item.unit} for ${item.name}?`
+    )) {
+        return;
+    }
+
+    saveInventoryForm(API.inventoryMovements, {
+        itemId,
+        movementType,
+        quantity,
+        costPerUnitSen,
+        reference: document.getElementById("movement-reference").value.trim(),
+        notes: document.getElementById("movement-notes").value.trim()
+    }, "movement", "Save Stock Movement");
+}
+
+function submitInventoryItem(event) {
+    event.preventDefault();
+
+    const message = document.getElementById("item-message");
+    const name = document.getElementById("item-name").value.trim();
+    const category = document.getElementById("item-category").value.trim();
+    const unit = document.getElementById("item-unit").value.trim();
+    const initialQuantity = Number(document.getElementById("item-quantity").value || 0);
+    const reorderLevel = Number(document.getElementById("item-reorder").value || 0);
+    const costPerUnitSen = parseCostToSen(document.getElementById("item-cost").value);
+    const supplierValue = document.getElementById("item-supplier").value;
+
+    if (!name || !category || !unit) {
+        showMessage(message, "Enter the ingredient name, category and unit.");
+        return;
+    }
+
+    if (
+        !Number.isFinite(initialQuantity) || initialQuantity < 0 ||
+        !Number.isFinite(reorderLevel) || reorderLevel < 0
+    ) {
+        showMessage(message, "Stock quantities cannot be negative.");
+        return;
+    }
+
+    if (costPerUnitSen === null) {
+        showMessage(message, "Enter a valid cost in RM, such as 12.50.");
+        return;
+    }
+
+    saveInventoryForm(API.inventoryItems, {
+        name,
+        category,
+        unit,
+        initialQuantity,
+        reorderLevel,
+        costPerUnitSen,
+        supplierId: supplierValue ? Number(supplierValue) : null
+    }, "item", "Save Ingredient");
+}
+
+function submitInventorySupplier(event) {
+    event.preventDefault();
+
+    const message = document.getElementById("supplier-message");
+    const name = document.getElementById("supplier-name").value.trim();
+
+    if (!name) {
+        showMessage(message, "Enter the supplier name.");
+        return;
+    }
+
+    saveInventoryForm(API.inventorySuppliers, {
+        name,
+        contactPerson: document.getElementById("supplier-contact").value.trim(),
+        phone: document.getElementById("supplier-phone").value.trim(),
+        email: document.getElementById("supplier-email").value.trim(),
+        address: document.getElementById("supplier-address").value.trim(),
+        notes: document.getElementById("supplier-notes").value.trim()
+    }, "supplier", "Save Supplier");
 }
 
 
