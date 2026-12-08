@@ -1951,6 +1951,202 @@ async function recordInventoryMovement(request, env, owner) {
 }
 
 
+
+// ==========================================
+// RESTAURANT SETTINGS
+// ==========================================
+
+async function ensureRestaurantSettings(env) {
+  await env.DB.prepare(`
+    INSERT OR IGNORE INTO restaurant_settings (id, restaurant_name)
+    VALUES (1, 'Urban Bites')
+  `).run();
+  return await env.DB.prepare(`
+    SELECT * FROM restaurant_settings WHERE id = 1 LIMIT 1
+  `).first();
+}
+
+async function getAdminSettings(env, owner) {
+  const [restaurant, menu] = await Promise.all([
+    ensureRestaurantSettings(env),
+    env.DB.prepare(`
+      SELECT id, name, category, description, price_sen, image_url, is_available
+      FROM menu_items
+      ORDER BY category COLLATE NOCASE ASC, name COLLATE NOCASE ASC
+      LIMIT 500
+    `).all()
+  ]);
+
+  return {
+    owner: { fullName: owner.full_name, email: owner.email },
+    restaurant: restaurant || {},
+    preferences: restaurant || {},
+    menu: menu.results || []
+  };
+}
+
+async function updateOwnerProfile(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+
+  const fullName = typeof parsed.value.fullName === "string" ? parsed.value.fullName.trim() : "";
+  const email = typeof parsed.value.email === "string" ? parsed.value.email.trim().toLowerCase() : "";
+  const currentPassword = typeof parsed.value.currentPassword === "string" ? parsed.value.currentPassword : "";
+
+  if (!fullName || fullName.length > 80) {
+    return jsonResponse({ success: false, message: "Enter a valid name of up to 80 characters." }, 400);
+  }
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return jsonResponse({ success: false, message: "Enter a valid email address." }, 400);
+  }
+  if (!currentPassword || currentPassword.length > 128) {
+    return jsonResponse({ success: false, message: "Enter your current password to confirm this change." }, 400);
+  }
+
+  const account = await env.DB.prepare(`
+    SELECT id, password_hash FROM owner_users WHERE id = ? AND is_active = 1 LIMIT 1
+  `).bind(owner.id).first();
+  if (!account || !(await verifyPassword(currentPassword, account.password_hash))) {
+    return jsonResponse({ success: false, message: "Current password is incorrect." }, 401);
+  }
+
+  const duplicate = await env.DB.prepare(`
+    SELECT id FROM owner_users WHERE email = ? COLLATE NOCASE AND id <> ? LIMIT 1
+  `).bind(email, owner.id).first();
+  if (duplicate) {
+    return jsonResponse({ success: false, message: "That email address is already used by another account." }, 409);
+  }
+
+  await env.DB.prepare(`
+    UPDATE owner_users SET full_name = ?, email = ? WHERE id = ? AND is_active = 1
+  `).bind(fullName, email, owner.id).run();
+
+  return jsonResponse({
+    success: true,
+    message: "Owner profile updated successfully.",
+    owner: { fullName, email }
+  });
+}
+
+async function updateOwnerPassword(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+
+  const currentPassword = typeof parsed.value.currentPassword === "string" ? parsed.value.currentPassword : "";
+  const newPassword = typeof parsed.value.newPassword === "string" ? parsed.value.newPassword : "";
+  if (!currentPassword || !newPassword || newPassword.length < 12 || newPassword.length > 128) {
+    return jsonResponse({ success: false, message: "Enter your current password and a new password of 12 to 128 characters." }, 400);
+  }
+
+  const account = await env.DB.prepare(`
+    SELECT password_hash FROM owner_users WHERE id = ? AND is_active = 1 LIMIT 1
+  `).bind(owner.id).first();
+  if (!account || !(await verifyPassword(currentPassword, account.password_hash))) {
+    return jsonResponse({ success: false, message: "Current password is incorrect." }, 401);
+  }
+  if (await verifyPassword(newPassword, account.password_hash)) {
+    return jsonResponse({ success: false, message: "Choose a password different from your current password." }, 400);
+  }
+
+  const newHash = await hashPassword(newPassword);
+  const token = getCookie(request, SESSION_COOKIE);
+  const currentTokenHash = token ? await sha256Hex(token) : "";
+
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE owner_users SET password_hash = ? WHERE id = ?`).bind(newHash, owner.id),
+    env.DB.prepare(`DELETE FROM owner_sessions WHERE owner_id = ? AND token_hash <> ?`).bind(owner.id, currentTokenHash)
+  ]);
+
+  return jsonResponse({
+    success: true,
+    message: "Password updated. Other active sessions have been signed out."
+  });
+}
+
+async function updateRestaurantInformation(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+  const body = parsed.value;
+
+  const restaurantName = typeof body.restaurantName === "string" ? body.restaurantName.trim() : "";
+  const phone = typeof body.phone === "string" ? body.phone.trim() : "";
+  const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+  const website = typeof body.website === "string" ? body.website.trim() : "";
+  const registrationNumber = typeof body.registrationNumber === "string" ? body.registrationNumber.trim() : "";
+  const address = typeof body.address === "string" ? body.address.trim() : "";
+
+  if (!restaurantName || restaurantName.length > 120) {
+    return jsonResponse({ success: false, message: "Enter a restaurant name of up to 120 characters." }, 400);
+  }
+  if (phone.length > 40 || email.length > 254 || website.length > 200 || registrationNumber.length > 80 || address.length > 500) {
+    return jsonResponse({ success: false, message: "One or more restaurant information fields are too long." }, 400);
+  }
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return jsonResponse({ success: false, message: "Enter a valid business email address." }, 400);
+  }
+  if (website) {
+    try {
+      const parsedUrl = new URL(website);
+      if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error("Invalid protocol");
+    } catch {
+      return jsonResponse({ success: false, message: "Enter a valid website URL starting with http:// or https://." }, 400);
+    }
+  }
+
+  await ensureRestaurantSettings(env);
+  await env.DB.prepare(`
+    UPDATE restaurant_settings
+    SET restaurant_name = ?, address = ?, phone = ?, email = ?, website = ?,
+        registration_number = ?, updated_by = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = 1
+  `).bind(restaurantName, address, phone, email, website, registrationNumber, owner.id).run();
+
+  const restaurant = await env.DB.prepare(`SELECT * FROM restaurant_settings WHERE id = 1`).first();
+  return jsonResponse({ success: true, message: "Restaurant information saved successfully.", restaurant });
+}
+
+async function updateSystemPreferences(request, env, owner) {
+  if (!isSameOrigin(request)) {
+    return jsonResponse({ success: false, message: "Request origin could not be verified." }, 403);
+  }
+  const parsed = await readJson(request);
+  if (parsed.error) return jsonResponse({ success: false, message: parsed.error }, 400);
+  const body = parsed.value;
+
+  const dateFormat = typeof body.dateFormat === "string" ? body.dateFormat : "";
+  const quotationPrefix = typeof body.quotationPrefix === "string" ? body.quotationPrefix.trim().toUpperCase() : "";
+  const invoicePrefix = typeof body.invoicePrefix === "string" ? body.invoicePrefix.trim().toUpperCase() : "";
+
+  if (!new Set(["DD MMM YYYY", "YYYY-MM-DD"]).has(dateFormat)) {
+    return jsonResponse({ success: false, message: "Select a supported date format." }, 400);
+  }
+  if (!/^[A-Z0-9-]{2,12}$/.test(quotationPrefix) || !/^[A-Z0-9-]{2,12}$/.test(invoicePrefix)) {
+    return jsonResponse({ success: false, message: "Document prefixes must contain 2 to 12 letters, numbers or hyphens." }, 400);
+  }
+  await ensureRestaurantSettings(env);
+  await env.DB.prepare(`
+    UPDATE restaurant_settings
+    SET date_format = ?, quotation_prefix = ?, invoice_prefix = ?,
+        updated_by = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = 1
+  `).bind(dateFormat, quotationPrefix, invoicePrefix, owner.id).run();
+
+  const preferences = await env.DB.prepare(`
+    SELECT currency, timezone, date_format, quotation_prefix, invoice_prefix
+    FROM restaurant_settings WHERE id = 1
+  `).first();
+  return jsonResponse({ success: true, message: "System preferences saved successfully.", preferences });
+}
+
 // ==========================================
 // URBAN BITES AI ASSISTANT
 // ==========================================
@@ -2550,6 +2746,66 @@ export default {
       }
     }
 
+
+
+    // ==========================================
+    // RESTAURANT SETTINGS (OWNER ONLY)
+    // ==========================================
+
+    if (url.pathname === "/api/admin/settings" && request.method === "GET") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return jsonResponse({ success: true, data: await getAdminSettings(env, owner) });
+      } catch (error) {
+        console.error("Settings load failed:", error);
+        return jsonResponse({ success: false, message: "Could not load restaurant settings. Run the settings database setup SQL and try again." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/admin/settings/profile" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return await updateOwnerProfile(request, env, owner);
+      } catch (error) {
+        console.error("Owner profile update failed:", error);
+        return jsonResponse({ success: false, message: "Owner profile could not be updated." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/admin/settings/password" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return await updateOwnerPassword(request, env, owner);
+      } catch (error) {
+        console.error("Owner password update failed:", error);
+        return jsonResponse({ success: false, message: "Password could not be updated." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/admin/settings/restaurant" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return await updateRestaurantInformation(request, env, owner);
+      } catch (error) {
+        console.error("Restaurant information update failed:", error);
+        return jsonResponse({ success: false, message: "Restaurant information could not be saved." }, 500);
+      }
+    }
+
+    if (url.pathname === "/api/admin/settings/preferences" && request.method === "POST") {
+      try {
+        const owner = await getOwner(request, env);
+        if (!owner) return jsonResponse({ success: false, message: "Please sign in." }, 401);
+        return await updateSystemPreferences(request, env, owner);
+      } catch (error) {
+        console.error("System preferences update failed:", error);
+        return jsonResponse({ success: false, message: "System preferences could not be saved." }, 500);
+      }
+    }
 
     // ==========================================
     // URBAN BITES AI ASSISTANT (OWNER ONLY)
