@@ -822,6 +822,39 @@ async function dashboardOverview(env) {
 
   ]);
 
+  const recentOrders = recent.results || [];
+  let recentOrdersWithItems = recentOrders.map(order => ({ ...order, items: [] }));
+
+  if (recentOrders.length > 0) {
+    const recentOrderIds = recentOrders.map(order => Number(order.id));
+    const recentPlaceholders = recentOrderIds.map(() => "?").join(", ");
+    const recentItemsResult = await env.DB.prepare(`
+      SELECT
+        id, order_id, menu_item_id, item_name, quantity,
+        unit_price_sen, subtotal_sen, remarks
+      FROM order_items
+      WHERE order_id IN (${recentPlaceholders})
+      ORDER BY order_id DESC, id ASC
+    `).bind(...recentOrderIds).all();
+
+    const recentItemsByOrder = new Map();
+    for (const item of recentItemsResult.results || []) {
+      const orderId = Number(item.order_id);
+      if (!recentItemsByOrder.has(orderId)) recentItemsByOrder.set(orderId, []);
+      recentItemsByOrder.get(orderId).push({
+        ...item,
+        quantity: Number(item.quantity || 0),
+        unit_price_sen: Number(item.unit_price_sen || 0),
+        subtotal_sen: Number(item.subtotal_sen || 0)
+      });
+    }
+
+    recentOrdersWithItems = recentOrders.map(order => ({
+      ...order,
+      items: recentItemsByOrder.get(Number(order.id)) || []
+    }));
+  }
+
   return {
     today: {
       orderCount: Number(today?.order_count || 0),
@@ -841,7 +874,7 @@ async function dashboardOverview(env) {
       orderCount: Number(row.order_count || 0)
     })),
 
-    recentOrders: recent.results || [],
+    recentOrders: recentOrdersWithItems,
 
     financeNote: "Revenue includes paid, non-cancelled orders only. Expenses and profit are not enabled until finance records are added."
   };
@@ -868,7 +901,7 @@ async function listOrders(env, url) {
   if (status !== "all" && allowedStatuses.has(status)) {
     statement = env.DB.prepare(`
       SELECT
-        id, customer_name, table_number, total_amount_sen,
+        id, customer_name, customer_phone, table_number, total_amount_sen,
         payment_status, order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
       FROM orders
@@ -878,7 +911,7 @@ async function listOrders(env, url) {
   } else {
     statement = env.DB.prepare(`
       SELECT
-        id, customer_name, table_number, total_amount_sen,
+        id, customer_name, customer_phone, table_number, total_amount_sen,
         payment_status, order_status,
         datetime(created_at, '+8 hours') AS created_at_myt
       FROM orders
@@ -887,8 +920,46 @@ async function listOrders(env, url) {
     `).bind(limit);
   }
 
-  const result = await statement.all();
-  return result.results || [];
+  const orderResult = await statement.all();
+  const orders = orderResult.results || [];
+
+  if (orders.length === 0) return [];
+
+  // Fetch all items for the selected orders in one query.
+  const orderIds = orders.map(order => Number(order.id));
+  const placeholders = orderIds.map(() => "?").join(", ");
+
+  const itemResult = await env.DB.prepare(`
+    SELECT
+      id, order_id, menu_item_id, item_name, quantity,
+      unit_price_sen, subtotal_sen, remarks
+    FROM order_items
+    WHERE order_id IN (${placeholders})
+    ORDER BY order_id DESC, id ASC
+  `).bind(...orderIds).all();
+
+  const itemsByOrder = new Map();
+
+  for (const item of itemResult.results || []) {
+    const orderId = Number(item.order_id);
+
+    if (!itemsByOrder.has(orderId)) {
+      itemsByOrder.set(orderId, []);
+    }
+
+    itemsByOrder.get(orderId).push({
+      ...item,
+      quantity: Number(item.quantity || 0),
+      unit_price_sen: Number(item.unit_price_sen || 0),
+      subtotal_sen: Number(item.subtotal_sen || 0),
+      remarks: item.remarks || ""
+    });
+  }
+
+  return orders.map(order => ({
+    ...order,
+    items: itemsByOrder.get(Number(order.id)) || []
+  }));
 }
 
 
